@@ -32,6 +32,8 @@ async function change(method, path, body) {
 const button = (text, onclick, className = "ghost") => h("button", { type: "button", className, onclick }, text);
 const date = (ms) => (ms ? new Date(ms).toLocaleDateString([], { dateStyle: "medium" }) : "never");
 /** Name and email, for lists where two people may share a name. */
+/** Same name always gets the same colour, as in the call. */
+const hue = (name) => [...name].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 360, 0);
 const label = (u) => `${u.displayName} (${u.email ?? u.username ?? "no email"})`;
 
 function render() {
@@ -42,16 +44,22 @@ function render() {
   $("admin-rooms").replaceChildren(
     ...(data.rooms.length ? data.rooms.map(roomBox) : [h("p", { className: "muted" }, "No rooms yet. Add the first one above.")]));
   $("admin-users").replaceChildren(...accounts.map(accountRow));
+  $("count-waiting").textContent = waiting.length || "";
+  $("count-rooms").textContent = data.rooms.length || "";
+  $("count-users").textContent = accounts.length || "";
 }
 
 function person(u, details) {
   return h("div", { className: "person" },
+    h("span", { className: "mini-avatar", ariaHidden: "true", style: `background:hsl(${hue(u.displayName)} 55% 45%)` },
+      (u.displayName.trim()[0] || "?").toUpperCase()),
+    h("div", { className: "person-text" },
     h("div", {}, h("strong", {}, u.displayName),
       u.isAdmin && h("span", { className: "tag" }, "Admin"),
       u.disabled && h("span", { className: "tag off" }, "Disabled"),
       u.id === myId && h("span", { className: "muted" }, " (you)")),
     h("div", { className: "muted" }, u.email ?? `No email yet (old username: ${u.username})`),
-    h("div", { className: "muted small" }, details));
+    h("div", { className: "muted small" }, details)));
 }
 
 function waitingRow(u) {

@@ -1,0 +1,58 @@
+# Builds the Windows app (.exe installer) and the Android app (.apk) in GitHub's free runners,
+# so no local Android SDK or Windows toolchain is needed.
+# Setup: Settings > Secrets and variables > Actions > Variables > new variable
+#   BVC_SERVER_URL = https://call.example.com   (your BVC server)
+# Run it from the Actions tab ("Build apps" > Run workflow). Results are under "Artifacts".
+name: Build apps
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      BVC_SERVER_URL: ${{ vars.BVC_SERVER_URL }}
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - run: cargo install tauri-cli --version "^2" --locked
+      - run: cargo tauri icon icon.svg -o icons
+      - run: cargo tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bvc-windows
+          path: |
+            desktop/target/release/bundle/nsis/*.exe
+            desktop/target/release/bvc-desktop.exe
+
+  android:
+    runs-on: ubuntu-latest
+    env:
+      BVC_SERVER_URL: ${{ vars.BVC_SERVER_URL }}
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: npm install
+      - run: npm run android:add
+      - run: ./gradlew assembleDebug
+        working-directory: mobile/android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bvc-android
+          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk

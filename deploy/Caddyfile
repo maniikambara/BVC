@@ -1,0 +1,6 @@
+# Caddy gets and renews the HTTPS certificate for {$DOMAIN} by itself.
+# Ports 80 and 443 must be open to the internet for that. WebSockets pass through unchanged.
+{$DOMAIN} {
+	encode gzip
+	reverse_proxy 127.0.0.1:8080
+}

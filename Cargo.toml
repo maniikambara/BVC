@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["server"]
-# The desktop app will be added here later as another member (e.g. "desktop").
+# desktop/ is a separate Cargo workspace on purpose: the Tauri crates stay out of the server build.
 
 [workspace.package]
 edition = "2021"

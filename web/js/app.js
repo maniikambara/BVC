@@ -9,6 +9,8 @@ const MIC = '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><pa
 const CAM = '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="M22 8l-6 4 6 4V8z"/>';
 const SLASH = '<line x1="3" y1="3" x2="21" y2="21"/>';
 const ICON = {
+  sun: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'),
+  moon: svg('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>'),
   mic: svg(MIC),
   micOff: svg(MIC + SLASH),
   cam: svg(CAM),
@@ -60,6 +62,7 @@ let selfTile = null;
 function renderToggle(btn, on, onIcon, offIcon) {
   btn.innerHTML = on ? onIcon : offIcon;
   btn.classList.toggle("off", !on);
+  btn.setAttribute("aria-pressed", String(!on)); // pressed means muted or off
 }
 
 function renderMediaButtons() {
@@ -277,6 +280,7 @@ function updateLayout() {
   const n = $("grid").children.length;
   const cols = n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4;
   $("grid").style.setProperty("--cols", cols);
+  $("grid").style.setProperty("--cols-sm", n <= 1 ? 1 : 2); // phones: 2 columns at most, the grid scrolls
   $("stage").classList.toggle("has-spotlight", $("spotlight").children.length > 0);
   $("people-count").textContent = `${peers.size + 1} in call`;
 }
@@ -410,10 +414,25 @@ function onOnline() {
   setTimeout(() => { if (lastHeard < asked) reconnect(); }, 4000);
 }
 
+let timerId = 0;
+/** Elapsed time in the call header. Started once; a reconnect does not restart it. */
+function startTimer() {
+  if (timerId) return;
+  const t0 = Date.now();
+  const tick = () => {
+    const s = Math.floor((Date.now() - t0) / 1000);
+    const [hh, mm, ss] = [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60].map((n) => String(n).padStart(2, "0"));
+    $("call-timer").textContent = hh === "00" ? `${mm}:${ss}` : `${hh}:${mm}:${ss}`;
+  };
+  tick();
+  timerId = setInterval(tick, 1000);
+}
+
 function showCall(name) {
   $("lobby").classList.add("hidden");
   $("call").classList.remove("hidden");
   $("room-name").textContent = name;
+  startTimer();
   speaking.start();
   sounds.join();
   selfTile = createTile(myName, { self: true });
@@ -950,7 +969,31 @@ function showAuth(message = "", next = "login") {
   $("auth-error").textContent = message;
 }
 
+function initTheme() {
+  const current = () => document.documentElement.dataset.theme
+    || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  const paint = () => document.querySelectorAll(".theme-toggle").forEach((b) => {
+    b.innerHTML = current() === "light" ? ICON.moon : ICON.sun; // shows what a click switches to
+  });
+  document.querySelectorAll(".theme-toggle").forEach((b) => {
+    b.onclick = () => {
+      const next = current() === "light" ? "dark" : "light";
+      document.documentElement.dataset.theme = next;
+      try { localStorage.setItem("theme", next); } catch { /* private mode: the choice just isn't kept */ }
+      paint();
+    };
+  });
+  paint();
+}
+
 function initAuth() {
+  $("pw-toggle").onclick = () => {
+    const show = $("auth-password").type === "password";
+    $("auth-password").type = show ? "text" : "password";
+    $("pw-toggle").textContent = show ? "Hide" : "Show";
+    $("pw-toggle").setAttribute("aria-label", show ? "Hide password" : "Show password");
+    $("pw-toggle").setAttribute("aria-pressed", String(show));
+  };
   $("auth-switch").onclick = () => setMode(AUTH_MODES[authMode].other);
   $("auth-forgot").onclick = () => setMode("forgot");
   $("auth-form").onsubmit = async (e) => {
@@ -988,6 +1031,10 @@ let joining = false;
 function showLobby(user) {
   me = user;
   $("me-name").textContent = user.displayName;
+  $("me-avatar").textContent = (user.displayName.trim()[0] || "?").toUpperCase();
+  const hour = new Date().getHours();
+  $("lobby-greeting").textContent = `${hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening"}, ${user.displayName.trim().split(/\s+/)[0]}`;
+  $("rooms").replaceChildren(...[0, 1, 2].map(() => h("div", { className: "skeleton" })));
   $("open-admin").classList.toggle("hidden", !user.isAdmin);
   $("auth").classList.add("hidden");
   $("lobby").classList.remove("hidden");
@@ -1016,9 +1063,9 @@ async function loadRooms() {
   if (json === shownRooms || joining) return; // redrawing would interrupt a click
   shownRooms = json;
   $("rooms").replaceChildren(...(rooms.length ? rooms.map(roomBox) : [
-    h("p", { className: "muted" }, me.isAdmin
-      ? "There are no rooms yet. Add one in the admin panel."
-      : "You haven't been added to a room yet. Ask an admin."),
+    h("div", { className: "empty-state" }, h("strong", {}, "No rooms yet"), h("span", {}, me.isAdmin
+      ? "Add one in the admin panel."
+      : "You haven't been added to a room yet. Ask an admin.")),
   ]));
 }
 
@@ -1028,7 +1075,14 @@ function roomBox(room) {
     type: "button",
     className: "room-box" + (n ? " live" : "") + (room.id === linkedRoom ? " linked" : ""),
     onclick: () => enterFromLobby(room),
-  }, h("strong", {}, room.name), h("span", {}, n ? `${n} in call: ${room.people.join(", ")}` : "Nobody here yet"));
+  },
+  h("div", { className: "room-top" }, h("strong", {}, room.name), h("span", { className: "status" }, n ? `${n} in call` : "Empty")),
+  h("div", { className: "room-people" },
+    n ? h("div", { className: "stack", ariaHidden: "true" },
+      ...room.people.slice(0, 4).map((p) => h("span", { className: "mini-avatar", style: `background:${colorFor(p)}` }, (p.trim()[0] || "?").toUpperCase())),
+      n > 4 && h("span", { className: "mini-avatar more" }, `+${n - 4}`)) : null,
+    h("span", {}, n ? room.people.join(", ") : "Nobody here yet")),
+  h("span", { className: "room-cta" }, "Join"));
 }
 
 async function enterFromLobby(room) {
@@ -1068,7 +1122,9 @@ async function start() {
 
 // ---------------------------------------------------------------- wiring
 function initLobby() {
+  initTheme();
   $("btn-screen").innerHTML = ICON.screen;
+  if (!navigator.mediaDevices?.getDisplayMedia) $("btn-screen").parentElement.classList.add("hidden");
   $("btn-chat").insertAdjacentHTML("afterbegin", ICON.chat);
   $("btn-leave").innerHTML = ICON.leave;
 

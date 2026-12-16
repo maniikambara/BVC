@@ -24,3 +24,8 @@ rustc-ice-*.txt
 #.idea/
 
 .env
+
+# Native app shells
+desktop/gen/
+mobile/node_modules/
+mobile/android/
