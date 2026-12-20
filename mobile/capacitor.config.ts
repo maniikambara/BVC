@@ -5,22 +5,19 @@ import type { CapacitorConfig } from "@capacitor/cli";
 //   BVC_SERVER_URL=https://call.example.com npm run android:debug
 const url = process.env.BVC_SERVER_URL?.trim().replace(/\/+$/, "");
 
-if (url && !url.startsWith("https://")) {
-  throw new Error("BVC_SERVER_URL must start with https:// (Android blocks the camera on plain http).");
+if (!url?.startsWith("https://")) {
+  throw new Error("Set BVC_SERVER_URL to the https:// address of your server (Android blocks the camera on http).");
 }
 
 const config: CapacitorConfig = {
   appId: "id.bvc.mobile",
   appName: "BVC",
   webDir: "www",
-  ...(url && {
-    server: {
-      url,
-      cleartext: false,
-      allowNavigation: [new URL(url).host],
-      errorPath: "index.html",
-    },
-  }),
+  server: {
+    url,
+    allowNavigation: [new URL(url).host],
+    errorPath: `index.html?server=${encodeURIComponent(url)}`,
+  },
 };
 
 export default config;

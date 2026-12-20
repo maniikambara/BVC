@@ -1,6 +1,6 @@
 import { openAdmin } from "./admin.js";
-import { $, API_BASE, api, h, toast } from "./api.js";
-import { SfuClient, setDegradation } from "./sfu.js";
+import { $, API_BASE, api, avatar, colorFor, h, initial, toast } from "./api.js";
+import { SfuClient } from "./sfu.js";
 
 // ---------------------------------------------------------------- icons
 const svg = (body) =>
@@ -9,25 +9,49 @@ const MIC = '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><pa
 const CAM = '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="M22 8l-6 4 6 4V8z"/>';
 const SLASH = '<line x1="3" y1="3" x2="21" y2="21"/>';
 const ICON = {
-  sun: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'),
-  moon: svg('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>'),
   mic: svg(MIC),
   micOff: svg(MIC + SLASH),
   cam: svg(CAM),
   camOff: svg(CAM + SLASH),
   screen: svg('<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>'),
   arrow: svg('<path d="M6 15l6-6 6 6"/>'),
+  volume: svg('<path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/>'),
+  volumeOff: svg('<path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M22 9l-6 6M16 9l6 6"/>'),
+  admin: svg('<path d="M12 2l8 3v6c0 5-3.4 9.3-8 11-4.6-1.7-8-6-8-11V5z"/><path d="M9 12l2 2 4-4"/>'),
   chat: svg('<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'),
+  link: svg('<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>'),
+  close: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
+  sun: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'),
+  moon: svg('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>'),
   leave: svg('<path d="M10.7 13.3a16 16 0 0 0 3.4 2.6l1.3-1.3a2 2 0 0 1 2.1-.4 12.8 12.8 0 0 0 2.8.7 2 2 0 0 1 1.7 2v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.4 19.4 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7 12.8 12.8 0 0 0 .7 2.8 2 2 0 0 1-.5 2.1L8.1 9.9"/><line x1="22" y1="2" x2="2" y2="22"/>'),
 };
 
-// ---------------------------------------------------------------- helpers
-function colorFor(name) {
-  let h = 0;
-  for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360;
-  return `hsl(${h} 55% 45%)`;
+// ---------------------------------------------------------------- theme
+function setTheme(theme) {
+  const root = document.documentElement;
+  root.dataset.theme = theme;
+  // The browser's own bars on phones.
+  document.querySelector('meta[name="theme-color"]').content = getComputedStyle(root).getPropertyValue("--bg");
+  for (const b of document.querySelectorAll(".theme-toggle")) {
+    b.innerHTML = theme === "light" ? ICON.moon : ICON.sun; // what a click switches to
+  }
 }
 
+/** Follow the system until someone picks a theme. index.html has set the first one already. */
+function initTheme() {
+  const light = matchMedia("(prefers-color-scheme: light)");
+  const current = () => document.documentElement.dataset.theme;
+  setTheme(current());
+  light.onchange = () => { if (!localStorage.theme) setTheme(light.matches ? "light" : "dark"); };
+  for (const b of document.querySelectorAll(".theme-toggle")) {
+    b.onclick = () => {
+      localStorage.theme = current() === "light" ? "dark" : "light";
+      setTheme(localStorage.theme);
+    };
+  }
+}
+
+// ---------------------------------------------------------------- devices
 const AUDIO_CONSTRAINTS = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
 const VIDEO_CONSTRAINTS = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
 
@@ -91,6 +115,7 @@ async function toggleMic() {
       await audioTx.sender.replaceTrack(local.audio);
       if (selfTile) speaking.watch("self", local.audio, selfTile.el);
     }
+    if (local.audio && selfTile) keepAlive(); // again, now that the microphone is allowed
   }
   if (local.audio) local.audio.enabled = prefs.micOn;
   renderMediaButtons();
@@ -120,27 +145,25 @@ async function toggleCam() {
 // ---------------------------------------------------------------- device menus
 let switching = false;
 
-async function renderDevices(kind) {
-  const { saved, list, menu, name } = DEVICES[kind];
+async function listDevices(list) {
   const all = await navigator.mediaDevices.enumerateDevices().catch(() => []);
   // Ids are blank until the browser has permission. "communications" is a Windows duplicate.
-  const devices = all.filter((d) => d.kind === list && d.deviceId && d.deviceId !== "communications");
+  return all.filter((d) => d.kind === list && d.deviceId && d.deviceId !== "communications");
+}
+
+const deviceItem = (text, checked, onclick) =>
+  h("button", { type: "button", className: "device", role: "menuitemradio", ariaChecked: checked, disabled: switching, onclick }, text);
+
+async function renderDevices(kind) {
+  const { saved, list, menu, name } = DEVICES[kind];
+  const devices = await listDevices(list);
   const current = local[kind]?.getSettings().deviceId ?? localStorage[saved];
-  const items = devices.map((d, i) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "device";
-    b.setAttribute("role", "menuitemradio");
-    b.setAttribute("aria-checked", d.deviceId === current);
-    b.textContent = d.label || `${name} ${i + 1}`;
-    b.disabled = switching;
-    b.onclick = () => chooseDevice(kind, d.deviceId);
-    return b;
-  });
-  if (!items.length) {
-    const p = document.createElement("p");
-    p.textContent = `No ${name.toLowerCase()} found, or permission was denied`;
-    items.push(p);
+  const items = devices.map((d, i) =>
+    deviceItem(d.label || `${name} ${i + 1}`, d.deviceId === current, () => chooseDevice(kind, d.deviceId)));
+  if (!items.length) items.push(h("p", {}, `No ${name.toLowerCase()} found, or permission was denied`));
+  if (kind === "audio" && canChooseSpeaker) {
+    items.unshift(h("h3", {}, name));
+    items.push(h("h3", {}, "Speaker"), ...await speakerItems());
   }
   $(menu).replaceChildren(...items);
 }
@@ -184,6 +207,88 @@ async function chooseDevice(kind, id) {
     renderMediaButtons();
     sendState();
   }
+}
+
+// ---------------------------------------------------------------- speaker
+// The chosen speaker is remembered in localStorage (speakerId). Phones choose it themselves.
+const canChooseSpeaker = "setSinkId" in HTMLMediaElement.prototype;
+let speakerId = ""; // in use now; "" is the system's default
+
+const useSpeaker = (output) => (output.sinkId === speakerId ? null : output.setSinkId?.(speakerId));
+
+/** An audio element for someone's sound. */
+function createAudio() {
+  const el = Object.assign(new Audio(), { autoplay: true });
+  useSpeaker(el)?.catch((e) => console.warn("speaker", e));
+  return el;
+}
+
+/** Play everything on the saved speaker, or on the default one while that is unplugged. */
+async function updateSpeaker() {
+  if (!canChooseSpeaker) return;
+  const saved = localStorage.speakerId;
+  speakerId = (await listDevices("audiooutput")).some((d) => d.deviceId === saved) ? saved : "";
+  const outputs = [...peers.values()].flatMap((p) => [p.audioEl, p.screenAudioEl]);
+  await Promise.all([...outputs, sounds.ctx].filter(Boolean).map(useSpeaker));
+}
+
+async function chooseSpeaker(id) {
+  toggleMenu("mic-menu", false);
+  localStorage.speakerId = id;
+  try {
+    await updateSpeaker();
+  } catch (e) {
+    console.warn("speaker", e);
+    toast("Could not use that speaker", true);
+    delete localStorage.speakerId;
+    updateSpeaker().catch(() => {});
+  }
+}
+
+async function speakerItems() {
+  const devices = await listDevices("audiooutput");
+  const byDefault = devices.find((d) => d.deviceId === "default");
+  const items = [
+    deviceItem(byDefault?.label || "System default", !speakerId, () => chooseSpeaker("")),
+    ...devices.filter((d) => d !== byDefault).map((d, i) =>
+      deviceItem(d.label || `Speaker ${i + 1}`, d.deviceId === speakerId, () => chooseSpeaker(d.deviceId))),
+  ];
+  // Firefox may leave some out of the list. Its own dialog has them all.
+  if (navigator.mediaDevices.selectAudioOutput) {
+    items.push(deviceItem("Other speaker…", false, async () => {
+      const picked = await navigator.mediaDevices.selectAudioOutput().catch(() => null); // null: cancelled
+      if (picked) chooseSpeaker(picked.deviceId);
+    }));
+  }
+  return items;
+}
+
+// ---------------------------------------------------------------- volume of shared screens
+// Remembered per person in localStorage (screenVolumes), from 0 to 1.
+const screenVolumes = JSON.parse(localStorage.screenVolumes ?? "{}");
+// iPhones leave the volume to their buttons, so there we only offer mute.
+const canSetVolume = Object.assign(new Audio(), { volume: 0.5 }).volume === 0.5;
+
+/** Mute button and slider for the sound of someone's shared screen. */
+function createVolume(name, audioEl) {
+  let before = 1; // what unmuting goes back to
+  const button = h("button", { type: "button" });
+  const slider = h("input", { type: "range", min: 0, max: 100, ariaLabel: `Volume of ${name}'s screen` });
+  const set = (volume) => {
+    if (volume) before = volume;
+    audioEl.volume = volume;
+    audioEl.muted = !volume;
+    slider.value = volume * 100;
+    slider.style.setProperty("--value", `${volume * 100}%`);
+    button.innerHTML = volume ? ICON.volume : ICON.volumeOff;
+    button.title = button.ariaLabel = volume ? "Mute this screen" : "Unmute this screen";
+    screenVolumes[name] = volume;
+    localStorage.screenVolumes = JSON.stringify(screenVolumes);
+  };
+  button.onclick = () => set(audioEl.muted ? before : 0);
+  slider.oninput = () => set(slider.value / 100);
+  set(screenVolumes[name] ?? 1);
+  return h("div", { className: "volume" }, button, canSetVolume && slider);
 }
 
 // ---------------------------------------------------------------- speaking indicator
@@ -260,9 +365,9 @@ function createTile(name, { self = false, screen = false } = {}) {
     <div class="avatar"><span></span></div>
     <div class="name"><span class="mic"></span><span class="label"></span></div>`;
   const video = el.querySelector("video");
-  const avatar = el.querySelector(".avatar span");
-  avatar.textContent = (name.trim()[0] || "?").toUpperCase();
-  avatar.style.background = colorFor(name);
+  const letter = el.querySelector(".avatar span");
+  letter.textContent = initial(name);
+  letter.style.background = colorFor(name);
   el.querySelector(".label").textContent = screen ? `${name}'s screen` : self ? `${name} (you)` : name;
   const micEl = el.querySelector(".mic");
   (screen ? $("spotlight") : $("grid")).append(el);
@@ -306,7 +411,7 @@ let lastCheck = 0;
 const clientId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** peerId -> { info, tile, audioEl, screenTile, screenAudioEl, pulled: Map<trackName,{mid,kind}>, chain, retries } */
+/** peerId -> { info, tile, audioEl, screenTile, screenAudioEl, screenVolume, pulled: Map<trackName,{mid,kind}>, chain, retries } */
 const peers = new Map();
 /** mid -> { peerId, kind } for tracks we receive */
 const midMap = new Map();
@@ -315,7 +420,14 @@ function send(msg) {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 function sendState() {
-  send({ type: "state", micOn: prefs.micOn && !!local.audio, camOn: prefs.camOn && !!local.video });
+  // Phones stop the camera while the screen is locked or another app is open.
+  const camPaused = document.hidden && matchMedia("(pointer: coarse)").matches;
+  send({ type: "state", micOn: prefs.micOn && !!local.audio, camOn: prefs.camOn && !!local.video && !camPaused });
+}
+
+/** Android app only: keep the call going while the phone is locked. Does nothing in a browser. */
+function keepAlive() {
+  window.Capacitor?.Plugins?.Call?.start().catch((e) => console.warn("keep alive", e));
 }
 
 async function joinCall(room) {
@@ -325,7 +437,11 @@ async function joinCall(room) {
   history.replaceState(null, "", `/room/${roomId}`);
   lastCheck = Date.now();
   setInterval(checkConnection, 5000);
-  window.addEventListener("online", onOnline);
+  window.addEventListener("online", checkSoon);
+  document.addEventListener("visibilitychange", () => {
+    sendState();
+    if (!document.hidden) checkSoon(); // a phone may have been asleep
+  });
 }
 
 /** Open the room's socket and enter once the server welcomes us. Also used to get back in. */
@@ -406,34 +522,38 @@ function checkConnection() {
   else send({ type: "ping" });
 }
 
-/** The network changed, e.g. another Wi-Fi. Check soon whether the connection survived. */
-function onOnline() {
+/** After the network changed or a phone was unlocked: check soon whether the connection survived. */
+function checkSoon() {
   if (reconnecting) return;
   const asked = Date.now();
   send({ type: "ping" });
   setTimeout(() => { if (lastHeard < asked) reconnect(); }, 4000);
 }
 
-let timerId = 0;
-/** Elapsed time in the call header. Started once; a reconnect does not restart it. */
+/** Show how long you have been in the call. Keeps counting through a reconnect. */
 function startTimer() {
-  if (timerId) return;
-  const t0 = Date.now();
+  const started = Date.now();
   const tick = () => {
-    const s = Math.floor((Date.now() - t0) / 1000);
-    const [hh, mm, ss] = [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60].map((n) => String(n).padStart(2, "0"));
-    $("call-timer").textContent = hh === "00" ? `${mm}:${ss}` : `${hh}:${mm}:${ss}`;
+    const s = Math.floor((Date.now() - started) / 1000);
+    const parts = [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60].map((n) => String(n).padStart(2, "0"));
+    $("call-timer").textContent = (parts[0] === "00" ? parts.slice(1) : parts).join(":");
   };
   tick();
-  timerId = setInterval(tick, 1000);
+  setInterval(tick, 1000);
 }
 
 function showCall(name) {
   $("lobby").classList.add("hidden");
   $("call").classList.remove("hidden");
   $("room-name").textContent = name;
+  // The admin panel takes the place of the people, so the call controls stay within reach.
+  $("stage").before($("admin"));
+  $("close-admin").textContent = "Back to call";
+  $("call-admin").classList.toggle("hidden", !me.isAdmin);
   startTimer();
+  keepAlive();
   speaking.start();
+  updateSpeaker().catch((e) => console.warn("speaker", e));
   sounds.join();
   selfTile = createTile(myName, { self: true });
   renderMediaButtons();
@@ -570,11 +690,9 @@ function handleServerMsg(msg) {
 
 function addPeer(info) {
   const tile = createTile(info.username);
-  const audioEl = new Audio();
-  audioEl.autoplay = true;
   const peer = {
-    info, tile, audioEl,
-    screenTile: null, screenAudioEl: null,
+    info, tile, audioEl: createAudio(),
+    screenTile: null, screenAudioEl: null, screenVolume: null,
     pulled: new Map(), chain: Promise.resolve(), retries: 0,
   };
   peers.set(info.id, peer);
@@ -688,11 +806,16 @@ function onTrack(track, mid) {
       peer.screenTile.video.srcObject = new MediaStream([track]);
       break;
     case "screen-audio":
-      peer.screenAudioEl ??= Object.assign(new Audio(), { autoplay: true });
+      if (!peer.screenAudioEl) {
+        peer.screenAudioEl = createAudio();
+        peer.screenVolume = createVolume(peer.info.username, peer.screenAudioEl);
+      }
       peer.screenAudioEl.srcObject = new MediaStream([track]);
       peer.screenAudioEl.play().catch(() => {});
       break;
   }
+  // The picture and its sound arrive in any order.
+  if (peer.screenTile && peer.screenVolume) peer.screenTile.el.append(peer.screenVolume);
 }
 
 function detach(peer, kind) {
@@ -701,7 +824,8 @@ function detach(peer, kind) {
     peer.screenTile = null;
   } else if (kind === "screen-audio" && peer.screenAudioEl) {
     peer.screenAudioEl.srcObject = null;
-    peer.screenAudioEl = null;
+    peer.screenVolume.remove();
+    peer.screenAudioEl = peer.screenVolume = null;
   } else if (kind === "audio") {
     speaking.unwatch(peer.info.id);
     peer.audioEl.srcObject = null;
@@ -712,40 +836,14 @@ function detach(peer, kind) {
 
 // ---------------------------------------------------------------- screen share
 // `hint` tells the encoder what it is looking at. `keep` is its degradationPreference for
-// slow connections: "balanced" stays near 60 fps by shrinking the picture (games), and
-// "maintain-resolution" gives up frame rate instead (text).
+// slow connections. Games keep both size and frame rate, and only get blurrier. Don't use
+// "balanced" for them: it starts every share at 10 fps and takes half a minute to recover.
+// "maintain-resolution" gives up frame rate to stay sharp (text).
 const SCREEN_MODES = {
-  game: { width: 1920, height: 1080, fps: 60, maxBitrate: 8_000_000, hint: "motion", keep: "balanced" },
-  light: { width: 1280, height: 720, fps: 60, maxBitrate: 4_000_000, hint: "motion", keep: "balanced" },
+  game: { width: 1920, height: 1080, fps: 60, maxBitrate: 8_000_000, hint: "motion", keep: "maintain-framerate-and-resolution" },
+  light: { width: 1280, height: 720, fps: 60, maxBitrate: 4_000_000, hint: "motion", keep: "maintain-framerate-and-resolution" },
   text: { width: 2560, height: 1440, fps: 30, maxBitrate: 5_000_000, hint: "detail", keep: "maintain-resolution" },
 };
-
-/**
- * Chrome shrinks a "balanced" picture in the first seconds, before it knows how fast the
- * connection is, and then often leaves it small. When there is bandwidth for the full
- * bitrate, switching the preference away and back makes it try full size again. Each try
- * waits twice as long as the last (up to a minute), so a picture that really doesn't fit won't keep jumping.
- */
-function keepFullSize({ mid, transceiver: { sender } }, track, mode) {
-  let wait = 8000;
-  let next = Date.now() + wait;
-  const client = sfu;
-  const timer = setInterval(async () => {
-    if (track.readyState === "ended" || client !== sfu) return clearInterval(timer);
-    if (Date.now() < next) return;
-    let out, pair;
-    for (const s of (await client.pc.getStats()).values()) {
-      if (s.type === "outbound-rtp" && s.mid === mid) out = s;
-      if (s.type === "candidate-pair" && s.nominated) pair = s;
-    }
-    const shrunk = out?.qualityLimitationReason === "bandwidth" && out.frameHeight < track.getSettings().height * 0.95;
-    if (!shrunk || !(pair?.availableOutgoingBitrate >= mode.maxBitrate) || track.readyState === "ended") return;
-    wait = Math.min(wait * 2, 60000);
-    next = Date.now() + wait;
-    await setDegradation(sender, "maintain-resolution");
-    await setDegradation(sender, mode.keep);
-  }, 2000);
-}
 
 const MENUS = { "mic-menu": "btn-mic-menu", "cam-menu": "btn-cam-menu", "screen-menu": "btn-screen" };
 
@@ -761,10 +859,6 @@ const closeMenus = () => toggleMenu("screen-menu", false);
 
 function onScreenButton() {
   if (screenShare) return stopScreen();
-  if (!navigator.mediaDevices.getDisplayMedia) {
-    toast("Screen sharing is not supported in this browser", true);
-    return;
-  }
   toggleMenu("screen-menu");
 }
 
@@ -819,7 +913,6 @@ async function publishScreen(client) {
     const mids = pushed.map((p) => p.mid);
     if (screenShare !== share) return await client.closeTracks(mids); // stopped meanwhile
     share.mids = mids;
-    if (mode.keep === "balanced") keepFullSize(pushed[0], items[0].track, mode);
     send({
       type: "publish",
       sessionId: client.sessionId,
@@ -905,15 +998,16 @@ let authMode = "login";
 let resetToken = null; // from an emailed link
 
 const AUTH_MODES = {
-  login: { intro: "Log in to join your rooms.", submit: "Log in", other: "register", switch: "Create an account" },
-  register: { intro: "Create an account. An admin approves it before you can log in.", submit: "Create account", other: "login", switch: "Back to log in" },
-  forgot: { intro: "Enter your email to get a link for a new password.", submit: "Send link", other: "login", switch: "Back to log in" },
-  reset: { intro: "Choose a new password.", submit: "Save password", other: "login", switch: "Back to log in" },
+  login: { title: "Welcome back", intro: "Log in to join your rooms.", submit: "Log in", other: "register", switch: "Create an account" },
+  register: { title: "Create an account", intro: "An admin approves it before you can log in.", submit: "Create account", other: "login", switch: "Back to log in" },
+  forgot: { title: "Forgot your password?", intro: "Enter your email to get a link for a new password.", submit: "Send link", other: "login", switch: "Back to log in" },
+  reset: { title: "Choose a new password", intro: "You will be logged out on every device.", submit: "Save password", other: "login", switch: "Back to log in" },
 };
 
 function setMode(next) {
   authMode = next;
   const m = AUTH_MODES[authMode];
+  $("auth-title").textContent = m.title;
   $("auth-intro").textContent = m.intro;
   $("auth-submit").textContent = m.submit;
   $("auth-switch").textContent = m.switch;
@@ -934,8 +1028,15 @@ function setMode(next) {
   $("auth-password").placeholder = choosing ? "At least 8 characters" : "";
   $("auth-password").minLength = choosing ? 8 : 0;
   $("auth-password").value = "";
+  showPassword(false);
   $("auth-error").textContent = $("auth-notice").textContent = "";
   (authMode === "reset" ? $("auth-password") : $("auth-email")).focus();
+}
+
+function showPassword(show) {
+  $("auth-password").type = show ? "text" : "password";
+  $("show-password").textContent = show ? "Hide" : "Show";
+  $("show-password").ariaLabel = show ? "Hide password" : "Show password";
 }
 
 /** Each returns the mode to show next and a message for it, or nothing when logged in. */
@@ -969,31 +1070,8 @@ function showAuth(message = "", next = "login") {
   $("auth-error").textContent = message;
 }
 
-function initTheme() {
-  const current = () => document.documentElement.dataset.theme
-    || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
-  const paint = () => document.querySelectorAll(".theme-toggle").forEach((b) => {
-    b.innerHTML = current() === "light" ? ICON.moon : ICON.sun; // shows what a click switches to
-  });
-  document.querySelectorAll(".theme-toggle").forEach((b) => {
-    b.onclick = () => {
-      const next = current() === "light" ? "dark" : "light";
-      document.documentElement.dataset.theme = next;
-      try { localStorage.setItem("theme", next); } catch { /* private mode: the choice just isn't kept */ }
-      paint();
-    };
-  });
-  paint();
-}
-
 function initAuth() {
-  $("pw-toggle").onclick = () => {
-    const show = $("auth-password").type === "password";
-    $("auth-password").type = show ? "text" : "password";
-    $("pw-toggle").textContent = show ? "Hide" : "Show";
-    $("pw-toggle").setAttribute("aria-label", show ? "Hide password" : "Show password");
-    $("pw-toggle").setAttribute("aria-pressed", String(show));
-  };
+  $("show-password").onclick = () => showPassword($("auth-password").type === "password");
   $("auth-switch").onclick = () => setMode(AUTH_MODES[authMode].other);
   $("auth-forgot").onclick = () => setMode("forgot");
   $("auth-form").onsubmit = async (e) => {
@@ -1028,13 +1106,17 @@ let shownRooms = null; // what is on screen, as JSON
 let linkedRoom = Number(location.pathname.match(/^\/room\/(\d+)/)?.[1]) || null; // from a room link
 let joining = false;
 
+function greeting(name) {
+  const hour = new Date().getHours();
+  const time = hour < 12 ? "morning" : hour < 18 ? "afternoon" : "evening";
+  return `Good ${time}, ${name.trim().split(/\s+/)[0]}`;
+}
+
 function showLobby(user) {
   me = user;
-  $("me-name").textContent = user.displayName;
-  $("me-avatar").textContent = (user.displayName.trim()[0] || "?").toUpperCase();
-  const hour = new Date().getHours();
-  $("lobby-greeting").textContent = `${hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening"}, ${user.displayName.trim().split(/\s+/)[0]}`;
-  $("rooms").replaceChildren(...[0, 1, 2].map(() => h("div", { className: "skeleton" })));
+  $("me").replaceChildren(avatar(user.displayName), h("strong", {}, user.displayName));
+  $("greeting").textContent = greeting(user.displayName);
+  $("rooms").replaceChildren(...[1, 2, 3].map(() => h("div", { className: "skeleton" }))); // until they load
   $("open-admin").classList.toggle("hidden", !user.isAdmin);
   $("auth").classList.add("hidden");
   $("lobby").classList.remove("hidden");
@@ -1063,26 +1145,29 @@ async function loadRooms() {
   if (json === shownRooms || joining) return; // redrawing would interrupt a click
   shownRooms = json;
   $("rooms").replaceChildren(...(rooms.length ? rooms.map(roomBox) : [
-    h("div", { className: "empty-state" }, h("strong", {}, "No rooms yet"), h("span", {}, me.isAdmin
-      ? "Add one in the admin panel."
-      : "You haven't been added to a room yet. Ask an admin.")),
+    h("div", { className: "empty-state" },
+      h("strong", {}, "No rooms yet"),
+      h("span", {}, me.isAdmin ? "Add one in the admin panel." : "You haven't been added to a room yet. Ask an admin.")),
   ]));
 }
 
 function roomBox(room) {
-  const n = room.people.length;
+  const { people } = room;
+  const n = people.length;
   return h("button", {
     type: "button",
     className: "room-box" + (n ? " live" : "") + (room.id === linkedRoom ? " linked" : ""),
     onclick: () => enterFromLobby(room),
   },
-  h("div", { className: "room-top" }, h("strong", {}, room.name), h("span", { className: "status" }, n ? `${n} in call` : "Empty")),
-  h("div", { className: "room-people" },
-    n ? h("div", { className: "stack", ariaHidden: "true" },
-      ...room.people.slice(0, 4).map((p) => h("span", { className: "mini-avatar", style: `background:${colorFor(p)}` }, (p.trim()[0] || "?").toUpperCase())),
-      n > 4 && h("span", { className: "mini-avatar more" }, `+${n - 4}`)) : null,
-    h("span", {}, n ? room.people.join(", ") : "Nobody here yet")),
-  h("span", { className: "room-cta" }, "Join"));
+    h("div", { className: "room-top" },
+      h("strong", {}, room.name),
+      h("span", { className: "status" }, n ? `${n} in call` : "Empty")),
+    h("div", { className: "room-people" },
+      n > 0 && h("div", { className: "stack" },
+        ...people.slice(0, 4).map(avatar),
+        n > 4 && h("span", { className: "mini-avatar more" }, `+${n - 4}`)),
+      h("span", {}, n ? people.join(", ") : "Nobody here yet")),
+    h("span", { className: "room-cta" }, "Join"));
 }
 
 async function enterFromLobby(room) {
@@ -1101,6 +1186,24 @@ async function enterFromLobby(room) {
     if (err.status === 401) showAuth("Your login has expired. Please log in again.");
     else $("lobby-error").textContent = err.message;
   }
+}
+
+/** Open or close the admin panel, from the rooms or during a call. */
+async function showAdmin(show) {
+  const inCall = !!selfTile;
+  if (show) {
+    try {
+      await openAdmin(me);
+    } catch (err) {
+      if (inCall) toast(err.message, true);
+      else $("lobby-error").textContent = err.message;
+      return;
+    }
+  }
+  $("admin").classList.toggle("hidden", !show);
+  $(inCall ? "stage" : "lobby").classList.toggle("hidden", show);
+  $("call-admin").classList.toggle("active", show);
+  if (!show && !inCall) loadRooms();
 }
 
 async function start() {
@@ -1124,27 +1227,20 @@ async function start() {
 function initLobby() {
   initTheme();
   $("btn-screen").innerHTML = ICON.screen;
+  // Phones can't share their screen from a web page.
   if (!navigator.mediaDevices?.getDisplayMedia) $("btn-screen").parentElement.classList.add("hidden");
   $("btn-chat").insertAdjacentHTML("afterbegin", ICON.chat);
   $("btn-leave").innerHTML = ICON.leave;
+  $("copy-link").insertAdjacentHTML("afterbegin", ICON.link);
+  $("call-admin").insertAdjacentHTML("afterbegin", ICON.admin);
+  $("chat-close").innerHTML = ICON.close;
 
   setInterval(() => {
     if (!document.hidden && !$("lobby").classList.contains("hidden")) loadRooms();
   }, 5000);
-  $("open-admin").onclick = async () => {
-    try {
-      await openAdmin(me);
-      $("lobby").classList.add("hidden");
-      $("admin").classList.remove("hidden");
-    } catch (err) {
-      $("lobby-error").textContent = err.message;
-    }
-  };
-  $("close-admin").onclick = () => {
-    $("admin").classList.add("hidden");
-    $("lobby").classList.remove("hidden");
-    loadRooms();
-  };
+  $("open-admin").onclick = () => showAdmin(true);
+  $("close-admin").onclick = () => showAdmin(false);
+  $("call-admin").onclick = () => showAdmin($("admin").classList.contains("hidden"));
 
   $("preview-mic").onclick = $("btn-mic").onclick = toggleMic;
   $("preview-cam").onclick = $("btn-cam").onclick = toggleCam;
@@ -1170,6 +1266,9 @@ function initLobby() {
       if (!$(menu).classList.contains("hidden")) renderDevices(kind);
     });
   }
+  navigator.mediaDevices?.addEventListener("devicechange", () => {
+    if (selfTile) updateSpeaker().catch((e) => console.warn("speaker", e));
+  });
   $("btn-chat").onclick = () => toggleChat();
   $("chat-close").onclick = () => toggleChat(false);
   $("btn-leave").onclick = () => {
@@ -1192,7 +1291,7 @@ function initLobby() {
   document.addEventListener("keydown", (e) => {
     if ($("call").classList.contains("hidden")) return;
     if (e.key === "Escape") closeMenus();
-    if (e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target.matches("input:not([type=range]), select") || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "m" || e.key === "M") toggleMic();
     if (e.key === "v" || e.key === "V") toggleCam();
   });
@@ -1202,11 +1301,10 @@ function initLobby() {
 }
 
 async function initMedia() {
-  // Ask for both devices up front; whatever is granted is reused in the call.
-  [local.audio, local.video] = await Promise.all([
-    acquire("audio"),
-    prefs.camOn ? acquire("video") : Promise.resolve(null),
-  ]);
+  // Ask for both devices up front; whatever is granted is reused in the call. One after the other:
+  // the Android app loses the first question when it gets two at once.
+  local.audio = await acquire("audio");
+  local.video = prefs.camOn ? await acquire("video") : null;
   if (!local.audio) prefs.micOn = false;
   if (!local.video) prefs.camOn = false;
   if (local.audio) local.audio.enabled = prefs.micOn;

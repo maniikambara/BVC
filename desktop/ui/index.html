@@ -36,7 +36,6 @@
         location.replace(u.origin + "/");
       } catch (e) { document.getElementById("err").textContent = e.message; localStorage.removeItem(KEY); }
     };
-    // Add "?change" to this page's address (or clear app data) to pick another server.
     if (localStorage.getItem(KEY) && !location.search.includes("change")) go(localStorage.getItem(KEY));
     document.getElementById("f").onsubmit = (e) => { e.preventDefault(); go(document.getElementById("u").value); };
   </script>

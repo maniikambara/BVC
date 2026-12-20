@@ -6,24 +6,21 @@
   <title>BVC</title>
   <style>
     :root { color-scheme: dark; font-family: system-ui, Roboto, sans-serif; }
-    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; box-sizing: border-box; background: #0b0d12; color: #eef0f6; text-align: center; }
-    p { color: #98a0b4; max-width: 32ch; }
-    button { min-height: 46px; padding: 0 22px; border: 0; border-radius: 10px; color: #fff; font: inherit; font-weight: 600; background: #4f5ef0; }
+    body {
+      display: grid; place-content: center; justify-items: center; gap: 14px; min-height: 100vh; margin: 0; padding: 24px;
+      box-sizing: border-box; text-align: center; background: #0b0d12; color: #eef0f6;
+    }
+    h1, p { margin: 0; }
+    p { max-width: 32ch; color: #98a0b4; }
+    button { min-height: 46px; padding: 0 22px; border: 0; border-radius: 10px; font: inherit; font-weight: 600; color: #fff; background: #4f5ef0; }
   </style>
 </head>
 <body>
-  <main>
-    <h1>BVC</h1>
-    <p id="msg">This app was built without a server address. Rebuild it with BVC_SERVER_URL set.</p>
-    <button id="retry" hidden>Try again</button>
-  </main>
+  <h1>BVC</h1>
+  <p>Could not reach the server. Check your internet connection.</p>
+  <button id="retry">Try again</button>
   <script>
-    // Capacitor shows this page when the server address is missing or the server cannot be reached.
-    const server = new URLSearchParams(location.search).get("server");
-    if (server) {
-      document.getElementById("msg").textContent = "Cannot reach the BVC server. Check your internet connection.";
-      const b = document.getElementById("retry"); b.hidden = false; b.onclick = () => location.replace(server);
-    }
+    document.getElementById("retry").onclick = () => location.replace(new URLSearchParams(location.search).get("server"));
   </script>
 </body>
 </html>

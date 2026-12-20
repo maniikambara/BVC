@@ -1,12 +1,17 @@
 # Changelog
 
-Changes to BVC, newest first. There are no release tags yet (the version is still 0.1.0), so
-entries are grouped by date, with the commit each change came in.
+Changes to BVC, newest first. Entries are grouped by date, with the commit each change came in and the release tag if there is one.
 
 ## Unreleased
 
+Speaker choice, screen volume, admin panel during a call, smoother game sharing
+
 ### Added
 
+- Choose the speaker for the call, in the menu beside the microphone button. The choice is remembered,
+  and the default speaker takes over while yours is unplugged. Phones choose the speaker themselves.
+- Volume slider and mute button on a shared screen that has sound. Remembered for each person.
+- Admins can open the admin panel during a call. It takes the place of the videos, and the call goes on.
 - Windows app (`desktop/`, Tauri 2) and Android app (`mobile/`, Capacitor 6) that open your BVC server
   in a native window, with a GitHub workflow that builds the installer and the APK.
 - `deploy/`: docker compose stack for a free cloud VM (BVC, SFU, MariaDB, Caddy HTTPS) and a
@@ -14,6 +19,7 @@ entries are grouped by date, with the commit each change came in.
 
 ### Changed
 
+- On a slow connection, a shared game gets blurrier instead of smaller or choppier.
 - New interface design: responsive layouts for phones, tablets and desktops, bottom call controls on
   phones, a two-column login page, safe-area support for notches, keyboard focus outlines, larger touch
   targets, and reduced-motion support.
@@ -22,6 +28,41 @@ entries are grouped by date, with the commit each change came in.
   headers), self-hosted Inter font, greeting and room cards with avatars and live status, loading
   skeletons, call timer, floating call controls, avatars and counts in the admin panel, password show
   and hide button, and loading spinners on buttons.
+
+### Fixed
+
+- A shared game no longer looks like a slideshow. It ran at about 10 fps and in a small size for the
+  first half minute, also on a fast connection.
+
+## 2026-12-17, v0.1.0
+
+New design, Windows and Android apps (`16784cf`, `88d944a`)
+
+### Added
+
+- Windows app (`desktop/`) and Android app (`mobile/`). Both open your BVC server in their own window.
+- GitHub workflow that builds both apps and publishes them when you push a version tag.
+- Both apps update themselves from the GitHub releases: Windows when it starts, Android after asking.
+- Only one window of the Windows app. Starting it again brings the open one to the front.
+- Light and dark theme. It follows the system until you pick one in the lobby or admin panel.
+- Time in the call, shown at the top of the call.
+- The Android app shows a notification during a call. Tap it to go back to the call.
+- Button to show the password while typing it.
+
+### Changed
+
+- New design for every page, with layouts for phones, tablets and desktops.
+- Room boxes show the people in the call as small avatars, and the admin panel shows avatars and counts.
+- The screen share button is hidden where the browser can't share the screen, like on phones.
+- The browser asks for the microphone and camera one after the other instead of both at once. The
+  Android app needs this.
+- Animations are off for people who turned them off in their system.
+- Locking a phone shows your camera as off to the others, because phones stop the camera then.
+
+### Fixed
+
+- Locking the phone or opening another app no longer ends a call in the Android app.
+- After you unlock a phone, a lost connection is noticed within 4 seconds.
 
 ## 2026-12-16
 

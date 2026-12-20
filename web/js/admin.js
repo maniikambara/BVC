@@ -1,7 +1,7 @@
 // Admin panel: approve accounts, manage them, create rooms and choose who can join them.
 // The server checks admin rights on every request; hiding the panel is only for looks.
 
-import { $, api, ask, h, toast } from "./api.js";
+import { $, api, ask, avatar, h, toast } from "./api.js";
 
 let data = { users: [], rooms: [] };
 let myId = null;
@@ -54,12 +54,12 @@ function person(u, details) {
     h("span", { className: "mini-avatar", ariaHidden: "true", style: `background:hsl(${hue(u.displayName)} 55% 45%)` },
       (u.displayName.trim()[0] || "?").toUpperCase()),
     h("div", { className: "person-text" },
-    h("div", {}, h("strong", {}, u.displayName),
-      u.isAdmin && h("span", { className: "tag" }, "Admin"),
-      u.disabled && h("span", { className: "tag off" }, "Disabled"),
-      u.id === myId && h("span", { className: "muted" }, " (you)")),
-    h("div", { className: "muted" }, u.email ?? `No email yet (old username: ${u.username})`),
-    h("div", { className: "muted small" }, details)));
+      h("div", {}, h("strong", {}, u.displayName),
+        u.isAdmin && h("span", { className: "tag" }, "Admin"),
+        u.disabled && h("span", { className: "tag off" }, "Disabled"),
+        u.id === myId && h("span", { className: "muted" }, " (you)")),
+      h("div", { className: "muted" }, u.email ?? `No email yet (old username: ${u.username})`),
+      h("div", { className: "muted small" }, details)));
 }
 
 function waitingRow(u) {

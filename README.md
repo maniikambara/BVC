@@ -31,16 +31,20 @@ Rust server only holds the secret SFU tokens and tells everyone in a room who is
 - Rooms: admins create them and add people. Everyone sees only the rooms they were added to, as
   boxes to click, with who is in the call right now
 - Admin panel: approve or reject accounts, make admins, disable or delete accounts, change emails,
-  create, rename and delete rooms, add and remove people
+  create, rename and delete rooms, add and remove people. Also opens during a call
 - Rejoins by itself after a network problem, without showing the person twice
 - Camera/mic preview before joining, mute (`M`) and camera (`V`) toggles
-- Switch microphone or camera during a call (arrow beside each button); the choice is remembered
-- Screen sharing (with tab/system audio where the browser allows it), shown in a spotlight area
-  - Modes: game/video (1080p 60 fps, up to 8 Mbps), lighter (720p 60 fps, 4 Mbps), text (1440p 30 fps, 5 Mbps).
+- Switch microphone, speaker or camera during a call (arrow beside each button); the choice is remembered
+- Screen sharing (with tab/system audio where the browser allows it), shown in a spotlight area, with
+  its own volume
+  - Modes: game/video (1080p, up to 60 fps and 8 Mbps), lighter (720p, up to 60 fps and 4 Mbps), text (1440p 30 fps, 5 Mbps).
+    The browser may capture fewer frames: about 35 fps for a 1080p game in Chrome and Edge on our test PC.
     Sent as H.264 so the graphics card can encode it. The SFU sends that bitrate to **each** viewer.
 - Speaking indicator, text chat with unread badge, join/leave notices
 - Responsive interface: works on phones (portrait and landscape), tablets and desktops, with large
   touch targets, notch/safe-area support, keyboard focus outlines, and reduced-motion support
+- Light and dark theme, and a layout for phones, tablets and desktops
+- Windows and Android apps that update themselves
 
 ## Setup
 
@@ -87,7 +91,7 @@ Rust server only holds the secret SFU tokens and tells everyone in a room who is
 ## Project layout
 
 ```
-Cargo.toml            workspace (the server only; desktop/ is its own workspace)
+Cargo.toml            workspace of the server; desktop/ is a separate Cargo workspace
 server/src/
   main.rs             router, static file serving, CORS
   config.rs           env config (database, own SFU, Cloudflare fallback, TURN)
@@ -107,55 +111,95 @@ web/
   js/admin.js         admin panel
   js/api.js           backend requests and small UI helpers
 server/migrations/    SQL to run in your database
-desktop/              Windows app (Tauri 2): a native window around the web client
-mobile/               Android app (Capacitor 6): the web client in an Android WebView
+desktop/              Windows app (Tauri 2), with its own Cargo workspace
+mobile/               Android app (Capacitor 6)
 deploy/               docker compose stack for a free cloud VM (BVC + SFU + database + HTTPS)
 Dockerfile            BVC server image
-.github/workflows/    builds the Windows installer and the Android APK on GitHub
+.github/workflows/    builds and releases both apps
 ```
 
-## Desktop (Windows) and Android apps
+## Desktop and Android apps
 
-Both apps are thin shells: they open **your BVC server** in a native window, so the page, login
-cookie and WebSocket share one origin, exactly as in a browser tab. The apps do not bundle the web
-client, so a server update reaches everyone without a new install. The server must use `https://`
-(the camera and microphone are blocked on plain http, except on `localhost`).
+Both apps open your BVC server in their own window, so they need a server on `https://`. The web client
+isn't inside them: after you update the server, the apps show the new version too. The apps themselves
+update from your GitHub releases.
 
-**Easiest: build on GitHub (no Android SDK or Windows machine needed).**
+### Release on GitHub
 
-1. Push this project to GitHub. In **Settings > Secrets and variables > Actions > Variables**, add
-   `BVC_SERVER_URL` = `https://call.example.com` (your server).
-2. **Actions > Build apps > Run workflow.** When it finishes, download `bvc-windows` (the `.exe`
-   installer) and `bvc-android` (`app-debug.apk`) from the run's **Artifacts**.
+Set up once, in the repository's **Settings → Secrets and variables → Actions**:
 
-**Build locally.**
+1. Create the key that signs the Android app, and choose a password for it (`keytool` comes with Java):
+
+   ```shell
+   keytool -genkeypair -keystore bvc.jks -alias bvc -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=BVC"
+   base64 -w0 bvc.jks
+   ```
+
+   Keep `bvc.jks` and its password safe and out of git. Android only installs an update that is signed
+   with the same key.
+2. Create the key that signs updates of the Windows app, and choose a password for it:
+
+   ```shell
+   npx @tauri-apps/cli@2 signer generate -w bvc-update.key
+   ```
+
+   Keep `bvc-update.key` and its password safe too. Without them, installed Windows apps can't update.
+3. Add these as repository variables and secrets:
+
+   | | Name | Value |
+   |---|---|---|
+   | Variable | `BVC_SERVER_URL` | The address people open BVC at, like `https://call.example.com` |
+   | Variable | `UPDATE_PUBLIC_KEY` | The text in `bvc-update.key.pub` |
+   | Secret | `UPDATE_PRIVATE_KEY` | The text in `bvc-update.key` |
+   | Secret | `UPDATE_PRIVATE_KEY_PASSWORD` | Its password |
+   | Secret | `ANDROID_KEYSTORE` | The output of the `base64` command |
+   | Secret | `ANDROID_KEYSTORE_PASSWORD` | The password of `bvc.jks` |
+
+Then push a tag for each release. The version comes from the tag:
 
 ```shell
-# Windows app: needs Rust and the Tauri CLI (cargo install tauri-cli --version "^2" --locked)
-cd desktop
-BVC_SERVER_URL=https://call.example.com cargo tauri build        # PowerShell: $env:BVC_SERVER_URL="..."
-# installer: desktop/target/release/bundle/nsis/
-
-# Android app: needs Node 20, JDK 17 and the Android SDK
-cd mobile
-npm install
-BVC_SERVER_URL=https://call.example.com npm run android:add
-cd android && ./gradlew assembleDebug
-# APK: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
-- Windows without `BVC_SERVER_URL`: the app shows a page that asks for the address once and remembers
-  it (open the app, then add `?change` to that page's address to pick another server). For testing,
-  `BVC_SERVER_URL` can also be set when you start the exe.
-- Android asks for the camera and microphone the first time you join a call.
-- **Screen sharing is not available in the Android app** (Android WebView has no screen capture API).
-  The button is hidden there. Watching someone else's shared screen works.
-- The APK is a debug build, which installs directly (allow "install unknown apps"). For the Play Store
-  or a release build you need your own signing key and a launcher icon; this skeleton uses Capacitor's
-  default icon and the Windows icon comes from `desktop/icon.svg` (`cargo tauri icon icon.svg`).
-- The Windows installer is not code-signed, so SmartScreen shows a warning on first run.
-- Not tested on real devices yet. `cargo check` of the desktop shell passes on Linux, and the Android
-  project generates with the permissions patch applied. Nothing was built into an exe or apk.
+The workflow builds `BVC_0.2.0_x64-setup.exe` and `BVC_0.2.0.apk` and puts them on the **Releases** page.
+To only try the build, use **Actions → Release → Run workflow** and download the files from the run.
+
+### Updates
+
+Installed apps update to the release that GitHub marks as **Latest**. The repository has to be public,
+because the apps download from it without a login.
+
+- **Windows:** looks for an update each time it starts, installs it and opens again. This takes a few
+  seconds.
+- **Android:** looks when you open the app, at most once an hour and never during a call, and asks before
+  it updates. The first time, Android wants you to allow BVC to install apps.
+
+Trial builds and apps you build yourself don't update.
+
+### Build on your computer
+
+```shell
+# Windows app, needs Rust and Node. The installer ends up in target/release/bundle/nsis/
+cd desktop
+npx @tauri-apps/cli@2 build
+
+# Android app, needs Node, JDK 17 and the Android SDK. Run it on an emulator or a phone
+cd mobile
+npm ci
+BVC_SERVER_URL=https://call.example.com npm run android:add
+cd android && ./gradlew installDebug
+```
+
+### Good to know
+
+- Windows app built without `BVC_SERVER_URL`: it asks for the address once. To change it, restart the
+  app and click the address while it says "Connecting…".
+- The installer isn't code-signed, so Windows SmartScreen warns the first time.
+- The Android app can watch a shared screen but not share its own.
+- A call in the Android app goes on while the phone is locked or another app is open, but the camera
+  pauses. If the phone still ends calls, set BVC's battery use to **Unrestricted** in Android's settings.
+- In a phone's browser, locking the screen can still end the call. Use the app there.
 
 ## Cloud stack (free VM)
 
@@ -175,7 +219,7 @@ Open `https://your-domain` and register. Then make that account the first admin:
 docker compose -f deploy/docker-compose.yml exec bvc bvc-web make-admin you@example.com
 ```
 
- The SFU README explains which free clouds can carry the media (it needs UDP:
+The SFU README explains which free clouds can carry the media (it needs UDP:
 Oracle Cloud Always Free works) and which firewall ports to open (TCP 80 and 443, UDP 40000 to 40003).
 
 ## Accounts
@@ -248,3 +292,6 @@ after a server restart everyone rejoins by themselves.
 - Test higher bit-rate limit
 - Test the Windows and Android apps on real devices; macOS and Linux desktop builds
 - Android screen sharing (needs a native screen-capture plugin)
+- Volume for each person's voice
+- Android: own app icon
+- Store message and allow user to send message without joining the voice room

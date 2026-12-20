@@ -11,8 +11,21 @@
   <title>BVC: voice and video calls</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%236c7bff'/%3E%3Crect x='6.5' y='10' width='12' height='12' rx='3' fill='%23fff'/%3E%3Cpath d='M21 14.2l5-2.9v9.4l-5-2.9z' fill='%23fff'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/css/style.css" />
+  <script>
+    // Here and not in app.js, so the page doesn't flash in the wrong theme first.
+    document.documentElement.dataset.theme =
+      localStorage.theme ?? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  </script>
 </head>
 <body>
+  <svg class="hidden">
+    <symbol id="logo" viewBox="0 0 32 32">
+      <rect width="32" height="32" rx="9" fill="currentColor" />
+      <rect x="6.5" y="10" width="12" height="12" rx="3" fill="#fff" />
+      <path d="M21 14.2l5-2.9v9.4l-5-2.9z" fill="#fff" />
+    </symbol>
+  </svg>
+
   <!-- ============ Log in / register / reset password ============ -->
   <main id="auth" class="screen auth-shell hidden">
     <aside class="auth-aside" aria-hidden="true">
@@ -81,7 +94,7 @@
   </main>
 
   <!-- ============ Admin panel ============ -->
-  <main id="admin" class="screen page hidden">
+  <section id="admin" class="page hidden" aria-label="Admin panel">
     <header class="page-header">
       <div class="brand"><svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="currentColor"/><rect x="6.5" y="10" width="12" height="12" rx="3" fill="#fff"/><path d="M21 14.2l5-2.9v9.4l-5-2.9z" fill="#fff"/></svg><span>Admin panel</span></div>
       <div class="row header-actions">
@@ -108,7 +121,7 @@
         <div id="admin-users" class="admin-list"></div>
       </section>
     </div>
-  </main>
+  </section>
 
   <!-- ============ Call ============ -->
   <main id="call" class="screen hidden">
@@ -117,11 +130,12 @@
       <div class="header-right">
         <span id="call-timer" class="pill timer" title="Call duration">00:00</span>
         <span id="people-count" class="pill"></span>
+        <button id="call-admin" class="ghost hidden" type="button" title="Admin panel" aria-label="Admin panel"><span class="label">Admin panel</span></button>
         <button id="copy-link" class="ghost" title="Copy room link" aria-label="Copy room link"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg><span class="label">Copy room link</span></button>
       </div>
     </header>
 
-    <div id="reconnecting" class="reconnecting hidden" role="status">Connection lost. Reconnecting…</div>
+    <div id="reconnecting" class="hidden" role="status">Connection lost. Reconnecting…</div>
 
     <section class="call-body">
       <div id="stage" class="stage">
@@ -141,7 +155,7 @@
       <div class="ctl-group split">
         <div id="mic-menu" class="ctl-menu hidden"></div>
         <button id="btn-mic" class="ctl" title="Mute / unmute (M)" aria-label="Mute or unmute microphone"></button>
-        <button id="btn-mic-menu" class="ctl arrow" title="Choose microphone" aria-label="Choose microphone" aria-expanded="false"></button>
+        <button id="btn-mic-menu" class="ctl arrow" title="Choose microphone and speaker" aria-label="Choose microphone and speaker" aria-expanded="false"></button>
       </div>
       <div class="ctl-group split">
         <div id="cam-menu" class="ctl-menu hidden"></div>
@@ -150,8 +164,8 @@
       </div>
       <div class="ctl-group">
         <div id="screen-menu" class="ctl-menu hidden">
-          <button type="button" data-mode="game"><strong>Game or video</strong><span>Smooth: 1080p, 60 fps, up to 8 Mbps</span></button>
-          <button type="button" data-mode="light"><strong>Game, slower internet</strong><span>Smooth: 720p, 60 fps, up to 4 Mbps</span></button>
+          <button type="button" data-mode="game"><strong>Game or video</strong><span>Smooth: 1080p, up to 60 fps and 8 Mbps</span></button>
+          <button type="button" data-mode="light"><strong>Game, slower internet</strong><span>Smooth: 720p, up to 60 fps and 4 Mbps</span></button>
           <button type="button" data-mode="text"><strong>Text or apps</strong><span>Sharp: up to 1440p, 30 fps, up to 5 Mbps</span></button>
         </div>
         <button id="btn-screen" class="ctl" title="Share screen" aria-label="Share screen" aria-expanded="false"></button>
