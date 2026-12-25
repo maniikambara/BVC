@@ -1,16 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "BVC",
-  "version": "0.1.0",
   "identifier": "id.bvc.desktop",
   "build": {
     "frontendDist": "./ui"
   },
   "app": {
-    "windows": [],
-    "security": {
-      "csp": null
-    }
+    "windows": []
   },
   "bundle": {
     "active": true,
@@ -21,9 +17,6 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ],
-    "windows": {
-      "webviewInstallMode": { "type": "downloadBootstrapper" }
-    }
+    ]
   }
 }

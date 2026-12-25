@@ -17,8 +17,19 @@ use crate::state::{RoomId, Shared};
 
 type Done = Result<StatusCode, AuthError>;
 
-/// id, email, username, display name, admin, disabled, approved, created, last login (ms).
-type UserRow = (u64, Option<String>, Option<String>, String, bool, bool, bool, i64, Option<i64>);
+/// id, email, username, display name, picture, admin, disabled, approved, created, last login (ms).
+type UserRow = (
+    u64,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    bool,
+    bool,
+    bool,
+    i64,
+    Option<i64>,
+);
 
 /// GET /api/admin/overview - every account, and every room with its members.
 pub async fn overview(
@@ -27,7 +38,7 @@ pub async fn overview(
 ) -> Result<Json<Value>, AuthError> {
     let db = &state.auth.db;
     let users: Vec<UserRow> = sqlx::query_as(
-        "SELECT id, email, username, display_name, is_admin, is_disabled,
+        "SELECT id, email, username, display_name, avatar_version, is_admin, is_disabled,
                 approved_at IS NOT NULL,
                 CAST(UNIX_TIMESTAMP(created_at) * 1000 AS SIGNED),
                 CAST(UNIX_TIMESTAMP(last_login_at) * 1000 AS SIGNED)
@@ -35,34 +46,49 @@ pub async fn overview(
     )
     .fetch_all(db)
     .await?;
-    let rooms: Vec<(u64, String)> = sqlx::query_as("SELECT id, name FROM rooms ORDER BY name")
-        .fetch_all(db)
-        .await?;
+    let rooms: Vec<(u64, String, bool)> =
+        sqlx::query_as("SELECT id, name, admin_screens FROM rooms ORDER BY name")
+            .fetch_all(db)
+            .await?;
     let members: Vec<(u64, u64)> = sqlx::query_as("SELECT room_id, user_id FROM room_members")
         .fetch_all(db)
         .await?;
 
     let users: Vec<Value> = users
         .into_iter()
-        .map(|(id, email, username, name, is_admin, disabled, approved, created, last_login)| {
-            json!({
-                "id": id,
-                "email": email,
-                "username": username,
-                "displayName": name,
-                "isAdmin": is_admin,
-                "disabled": disabled,
-                "approved": approved,
-                "createdAt": created,
-                "lastLoginAt": last_login,
-            })
-        })
+        .map(
+            |(
+                id,
+                email,
+                username,
+                name,
+                avatar,
+                is_admin,
+                disabled,
+                approved,
+                created,
+                last_login,
+            )| {
+                json!({
+                    "id": id,
+                    "email": email,
+                    "username": username,
+                    "displayName": name,
+                    "avatar": avatar,
+                    "isAdmin": is_admin,
+                    "disabled": disabled,
+                    "approved": approved,
+                    "createdAt": created,
+                    "lastLoginAt": last_login,
+                })
+            },
+        )
         .collect();
     let rooms: Vec<Value> = rooms
         .into_iter()
-        .map(|(id, name)| {
+        .map(|(id, name, admin_screens)| {
             let ids: Vec<u64> = members.iter().filter(|m| m.0 == id).map(|m| m.1).collect();
-            json!({ "id": id, "name": name, "memberIds": ids })
+            json!({ "id": id, "name": name, "adminScreens": admin_screens, "memberIds": ids })
         })
         .collect();
     Ok(Json(json!({ "users": users, "rooms": rooms })))
@@ -96,6 +122,16 @@ pub async fn update_user(
         .transpose()?;
 
     let mut tx = state.auth.db.begin().await?;
+    // Two admins who demote each other at the same moment must not both succeed.
+    let still_admin: Option<(u64,)> = sqlx::query_as(
+        "SELECT id FROM users WHERE id = ? AND is_admin = 1 AND is_disabled = 0 FOR UPDATE",
+    )
+    .bind(admin.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if still_admin.is_none() {
+        return Err(AuthError::NotAdmin);
+    }
     let exists: Option<(u64,)> = sqlx::query_as("SELECT id FROM users WHERE id = ? FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -144,12 +180,17 @@ pub async fn update_user(
 
     state.auth.forget_cached();
     if body.disabled == Some(true) {
-        state.kick(Some(id), None, "Your account was disabled.");
-    } else if body.is_admin == Some(false) {
+        state.end_logins(id, |_| true, "Your account was disabled.");
+    } else if let Some(on) = body.is_admin {
+        state.set_admin(id, on);
         // Admins can be in rooms they were never added to.
         for room in state.rooms_with(id) {
             if access(&state, id, room).await?.is_none() {
-                state.kick(Some(id), Some(room), "You no longer have access to this room.");
+                state.kick(
+                    Some(id),
+                    Some(room),
+                    "You no longer have access to this room.",
+                );
             }
         }
     }
@@ -174,8 +215,7 @@ pub async fn delete_user(
         return Err(AuthError::NotFound);
     }
     tracing::info!(admin = admin.id, user = id, "account deleted");
-    state.auth.forget_cached();
-    state.kick(Some(id), None, "Your account was deleted.");
+    state.end_logins(id, |_| true, "Your account was deleted.");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -218,22 +258,40 @@ pub async fn create_room(
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
 
-/// PATCH /api/admin/rooms/{id} - rename.
-pub async fn rename_room(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomChanges {
+    #[serde(flatten)]
+    name: Option<RoomBody>,
+    admin_screens: Option<bool>,
+}
+
+/// PATCH /api/admin/rooms/{id} - rename, or choose who can share a screen.
+pub async fn update_room(
     _admin: AdminUser,
     State(state): State<Shared>,
     Path(id): Path<RoomId>,
-    Json(body): Json<RoomBody>,
+    Json(body): Json<RoomChanges>,
 ) -> Done {
-    let found = sqlx::query("UPDATE rooms SET name = ? WHERE id = ?")
-        .bind(body.name()?)
+    let name = body.name.as_ref().map(RoomBody::name).transpose()?;
+    let exists: Option<(u64,)> = sqlx::query_as("SELECT id FROM rooms WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.auth.db)
+        .await?;
+    if exists.is_none() {
+        return Err(AuthError::NotFound);
+    }
+    sqlx::query(
+        "UPDATE rooms SET name = COALESCE(?, name), admin_screens = COALESCE(?, admin_screens) WHERE id = ?",
+    )
+        .bind(name)
+        .bind(body.admin_screens)
         .bind(id)
         .execute(&state.auth.db)
         .await
-        .map_err(or_name_taken)?
-        .rows_affected();
-    if found == 0 {
-        return Err(AuthError::NotFound);
+        .map_err(or_name_taken)?;
+    if let Some(only_admins) = body.admin_screens {
+        state.set_admin_screens(id, only_admins);
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -295,7 +353,37 @@ pub async fn remove_member(
     state.auth.forget_cached();
     // Admins keep access to every room.
     if access(&state, user, room).await?.is_none() {
-        state.kick(Some(user), Some(room), "You no longer have access to this room.");
+        state.kick(
+            Some(user),
+            Some(room),
+            "You no longer have access to this room.",
+        );
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// GET /api/admin/health - how the server and its SFUs are doing. No addresses, ids or tokens.
+pub async fn health(
+    _admin: AdminUser,
+    State(state): State<Shared>,
+) -> Result<Json<Value>, AuthError> {
+    let (accounts, waiting, messages, files): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM users WHERE approved_at IS NOT NULL),
+                (SELECT COUNT(*) FROM users WHERE approved_at IS NULL),
+                (SELECT COUNT(*) FROM messages WHERE created_at > NOW(3) - INTERVAL 7 DAY),
+                (SELECT CAST(COALESCE(SUM(size), 0) AS SIGNED) FROM files)",
+    )
+    .fetch_one(&state.auth.db)
+    .await?;
+    let calls: Vec<Value> = {
+        let rooms = state.rooms.lock().unwrap();
+        rooms
+            .iter()
+            .map(|(id, r)| json!({ "room": id, "people": r.peers.len(), "sfu": r.backend }))
+            .collect()
+    };
+    Ok(Json(json!({
+        "accounts": accounts, "waiting": waiting, "messagesThisWeek": messages, "fileBytes": files,
+        "online": state.hub.online_count(), "calls": calls, "sfu": state.sfu.health().await,
+    })))
 }

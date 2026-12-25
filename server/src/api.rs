@@ -2,6 +2,8 @@
 //! session (your own SFU or Cloudflare), adding the secret app token server-side so it
 //! never reaches clients.
 
+use std::time::Duration;
+
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -16,6 +18,9 @@ use crate::auth::AuthUser;
 use crate::sfu::SfuResponse;
 use crate::state::{RoomId, SfuSession, Shared};
 
+/// In one request. Joining a full room pulls a few tracks per person.
+const MAX_TRACKS: usize = 64;
+
 fn error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "errorDescription": msg.into() }))).into_response()
 }
@@ -23,8 +28,7 @@ fn error(status: StatusCode, msg: impl Into<String>) -> Response {
 fn relay(res: anyhow::Result<SfuResponse>) -> Response {
     match res {
         Ok(r) => {
-            let status =
-                StatusCode::from_u16(r.status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let status = StatusCode::from_u16(r.status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             (status, Json(r.body)).into_response()
         }
         Err(e) => {
@@ -71,14 +75,28 @@ pub async fn new_session(
         _ => return not_in_room(),
     };
 
-    let (backend, res) = match state.sfu.create_session(pinned).await {
+    if !state
+        .limits
+        .allow("session", user.id, 30, Duration::from_secs(60))
+    {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many new connections, wait a moment",
+        );
+    }
+    let (backend, mut res) = match state.sfu.create_session(pinned).await {
         Ok(v) => v,
         Err(e) => {
             tracing::error!("could not create an SFU session: {e}");
             return error(StatusCode::BAD_GATEWAY, "no SFU is available");
         }
     };
-    let Some(id) = res.body.get("sessionId").and_then(Value::as_str) else {
+    let Some(id) = res
+        .body
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
         return relay(Ok(res));
     };
 
@@ -90,16 +108,33 @@ pub async fn new_session(
         };
         if room.backend != Some(backend) {
             if let Some(old) = room.backend {
-                tracing::warn!(room = q.room, "room moved from {old:?} SFU to {backend:?} SFU");
+                tracing::warn!(
+                    room = q.room,
+                    "room moved from {old:?} SFU to {backend:?} SFU"
+                );
             }
             room.backend = Some(backend);
         }
-        state.sessions.lock().unwrap().insert(
-            id.to_string(),
-            SfuSession { backend, user_id: user.id, room: q.room },
+        let mut sessions = state.sessions.lock().unwrap();
+        // Someone is in a room once, with one media connection. A new one replaces a failed one.
+        sessions.retain(|old, s| {
+            let keep = s.user_id != user.id || s.room != q.room;
+            if !keep {
+                state.end_session(s.backend, old.clone());
+            }
+            keep
+        });
+        sessions.insert(
+            id.clone(),
+            SfuSession {
+                backend,
+                user_id: user.id,
+                room: q.room,
+            },
         );
     }
     tracing::info!(room = q.room, session = %id, "session on {backend:?} SFU");
+    res.body["sfu"] = json!(backend); // so people can see which SFU carries the call
     relay(Ok(res))
 }
 
@@ -116,8 +151,16 @@ pub async fn new_tracks(
     };
     // Remote tracks may only be pulled from sessions in the same room, on the same SFU.
     if let Some(tracks) = body.get("tracks").and_then(Value::as_array) {
+        if tracks.len() > MAX_TRACKS {
+            return error(StatusCode::BAD_REQUEST, "too many tracks");
+        }
         for t in tracks {
-            if t.get("location").and_then(Value::as_str) == Some("remote") {
+            let location = t.get("location").and_then(Value::as_str);
+            // Anything else might mean "remote" to an SFU without being checked here.
+            if !matches!(location, Some("local" | "remote")) {
+                return error(StatusCode::BAD_REQUEST, "a track is either local or remote");
+            }
+            if location == Some("remote") {
                 let sid = t.get("sessionId").and_then(Value::as_str).unwrap_or("");
                 match state.session(sid) {
                     Some(s) if s.room == room && s.backend == backend => {}
@@ -135,7 +178,12 @@ pub async fn new_tracks(
     relay(
         state
             .sfu
-            .call(backend, Method::POST, &format!("/sessions/{id}/tracks/new"), Some(body))
+            .call(
+                backend,
+                Method::POST,
+                &format!("/sessions/{id}/tracks/new"),
+                Some(body),
+            )
             .await,
     )
 }
@@ -154,7 +202,12 @@ pub async fn renegotiate(
     relay(
         state
             .sfu
-            .call(backend, Method::PUT, &format!("/sessions/{id}/renegotiate"), Some(body))
+            .call(
+                backend,
+                Method::PUT,
+                &format!("/sessions/{id}/renegotiate"),
+                Some(body),
+            )
             .await,
     )
 }
@@ -173,7 +226,12 @@ pub async fn close_tracks(
     relay(
         state
             .sfu
-            .call(backend, Method::PUT, &format!("/sessions/{id}/tracks/close"), Some(body))
+            .call(
+                backend,
+                Method::PUT,
+                &format!("/sessions/{id}/tracks/close"),
+                Some(body),
+            )
             .await,
     )
 }

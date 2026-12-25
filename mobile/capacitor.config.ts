@@ -1,8 +1,7 @@
 import type { CapacitorConfig } from "@capacitor/cli";
 
-// The app opens your BVC server inside the Android WebView, so the page, login cookie and
-// WebSocket all share one origin, like a browser tab. The address is fixed at build time:
-//   BVC_SERVER_URL=https://call.example.com npm run android:debug
+// The app opens your BVC server, so the page, login cookie and WebSocket share one origin, like
+// in a browser tab. The address is fixed when the app is built.
 const url = process.env.BVC_SERVER_URL?.trim().replace(/\/+$/, "");
 
 if (!url?.startsWith("https://")) {

@@ -1,5 +1,5 @@
-# BVC + SFU + database + HTTPS on one free cloud VM.
-# Run from the BVC folder, with the SFU folder next to it:
+# BVC + your own SFU + database + HTTPS on one free cloud VM.
+# Set SFU_DIR in deploy/.env to the folder of the SFU (it needs a Dockerfile), then run from the BVC folder:
 #   docker compose -f deploy/docker-compose.yml up -d --build
 # Everything except the database uses the host network: media needs real UDP ports on the
 # public IP, and the SFU's HTTP API then stays on 127.0.0.1 where only BVC can reach it.
@@ -18,7 +18,7 @@ services:
       - "127.0.0.1:3306:3306"
     volumes:
       - db-data:/var/lib/mysql
-      # Runs 001 and 002 the first time the database is created.
+      # Runs every file the first time the database is created.
       - ../server/migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
@@ -27,7 +27,7 @@ services:
       retries: 12
 
   sfu:
-    build: ../../SFU
+    build: ${SFU_DIR:?set SFU_DIR in deploy/.env}
     restart: unless-stopped
     network_mode: host
     environment:

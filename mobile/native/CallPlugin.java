@@ -20,8 +20,17 @@ import com.getcapacitor.annotation.PermissionCallback;
 )
 public class CallPlugin extends Plugin {
 
+    private static CallPlugin current;
+
+    /** Press a button of the page, for the notification. `name` is a constant of CallService. */
+    static void press(String name) {
+        CallPlugin plugin = current;
+        if (plugin != null) plugin.getBridge().eval("window.bvcShell?.command('" + name + "')", null);
+    }
+
     @Override
     public void load() {
+        current = this;
         // Leaving a call always opens another page, so the web client doesn't have to say so.
         getBridge().addWebViewListener(new WebViewListener() {
             @Override
@@ -33,6 +42,7 @@ public class CallPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        if (current == this) current = null;
         stopCall();
     }
 

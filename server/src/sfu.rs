@@ -5,6 +5,7 @@
 //! A session then stays on the SFU that created it, since tracks can only be pulled
 //! between sessions on the same SFU.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -36,8 +37,18 @@ pub struct SfuClient {
     own: Option<SfuCreds>,
     cf: Option<SfuCreds>,
     own_down_until: Mutex<Option<Instant>>,
+    /// Since the server started, for the admin panel.
+    counts: Counts,
     turn_key_id: Option<String>,
     turn_key_token: Option<String>,
+}
+
+#[derive(Default)]
+struct Counts {
+    own: AtomicU64,
+    cloudflare: AtomicU64,
+    own_failed: AtomicU64,
+    cloudflare_failed: AtomicU64,
 }
 
 impl SfuClient {
@@ -52,6 +63,7 @@ impl SfuClient {
             own: cfg.own_sfu.clone(),
             cf: cfg.cf_sfu.clone(),
             own_down_until: Mutex::new(None),
+            counts: Counts::default(),
             turn_key_id: cfg.cf_turn_key_id.clone(),
             turn_key_token: cfg.cf_turn_key_token.clone(),
         }
@@ -110,7 +122,10 @@ impl SfuClient {
         preferred: Option<Backend>,
     ) -> anyhow::Result<(Backend, SfuResponse)> {
         let mut order: Vec<Backend> = Vec::with_capacity(2);
-        for b in preferred.into_iter().chain([Backend::Own, Backend::Cloudflare]) {
+        for b in preferred
+            .into_iter()
+            .chain([Backend::Own, Backend::Cloudflare])
+        {
             if !order.contains(&b) {
                 order.push(b);
             }
@@ -121,12 +136,15 @@ impl SfuClient {
             if self.creds(backend).is_none() {
                 continue;
             }
-            if backend == Backend::Own && !self.own_available() && preferred != Some(Backend::Own)
-            {
+            if backend == Backend::Own && !self.own_available() && preferred != Some(Backend::Own) {
                 continue;
             }
-            match self.call(backend, Method::POST, "/sessions/new", None).await {
+            match self
+                .call(backend, Method::POST, "/sessions/new", None)
+                .await
+            {
                 Ok(r) if r.status.is_success() && r.body.get("sessionId").is_some() => {
+                    self.count(backend, true);
                     return Ok((backend, r));
                 }
                 Ok(r) => {
@@ -136,6 +154,7 @@ impl SfuClient {
                     last_err = anyhow::anyhow!("{backend:?} SFU unreachable: {e}");
                 }
             }
+            self.count(backend, false);
             tracing::warn!("{last_err}");
             if backend == Backend::Own {
                 *self.own_down_until.lock().unwrap() = Some(Instant::now() + OWN_SFU_RETRY_AFTER);
@@ -147,10 +166,46 @@ impl SfuClient {
         Err(last_err)
     }
 
+    fn count(&self, backend: Backend, worked: bool) {
+        let c = &self.counts;
+        let counter = match (backend, worked) {
+            (Backend::Own, true) => &c.own,
+            (Backend::Own, false) => &c.own_failed,
+            (Backend::Cloudflare, true) => &c.cloudflare,
+            (Backend::Cloudflare, false) => &c.cloudflare_failed,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Which SFUs are set up and how they are doing. Nothing secret.
+    pub async fn health(&self) -> Value {
+        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        // BSFU counts its own sessions. An SFU without that address still answers, just not with 200.
+        let own_sessions = match self.own {
+            Some(_) => match self.call(Backend::Own, Method::GET, "/stats", None).await {
+                Ok(r) => json!({ "reachable": true, "sessions": r.body.get("sessions") }),
+                Err(_) => json!({ "reachable": false }),
+            },
+            None => Value::Null,
+        };
+        json!({
+            "own": self.own.is_some().then(|| json!({
+                "live": own_sessions, "skipped": !self.own_available(),
+                "created": n(&self.counts.own), "failed": n(&self.counts.own_failed),
+            })),
+            "cloudflare": self.cf.is_some().then(|| json!({
+                "created": n(&self.counts.cloudflare), "failed": n(&self.counts.cloudflare_failed),
+            })),
+            "turn": self.turn_key_id.is_some() && self.turn_key_token.is_some(),
+        })
+    }
+
     /// Stop everything a session sends and receives. Best effort: sessions also time out.
     pub async fn end_session(&self, backend: Backend, id: &str) {
         let path = format!("/sessions/{id}");
-        let Ok(r) = self.call(backend, Method::GET, &path, None).await else { return };
+        let Ok(r) = self.call(backend, Method::GET, &path, None).await else {
+            return;
+        };
         let mids: Vec<Value> = r.body["tracks"]
             .as_array()
             .into_iter()
@@ -162,7 +217,15 @@ impl SfuClient {
             return;
         }
         let body = json!({ "tracks": mids, "force": true });
-        match self.call(backend, Method::PUT, &format!("{path}/tracks/close"), Some(body)).await {
+        match self
+            .call(
+                backend,
+                Method::PUT,
+                &format!("{path}/tracks/close"),
+                Some(body),
+            )
+            .await
+        {
             Ok(r) if r.status.is_success() => {}
             Ok(r) => tracing::debug!("could not end session {id}: {}", r.status),
             Err(e) => tracing::debug!("could not end session {id}: {e}"),

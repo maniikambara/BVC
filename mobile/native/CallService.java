@@ -25,6 +25,9 @@ public class CallService extends Service {
     private static final String CHANNEL = "call";
     private static final int NOTIFICATION_ID = 1;
 
+    private static final String MIC = "mic";
+    private static final String DEAFEN = "deafen";
+
     /** Whether a call is going on. Installing an update would end it. */
     static volatile boolean running;
 
@@ -47,6 +50,10 @@ public class CallService extends Service {
     /** Also runs again during a call, when the microphone or the notification is allowed later. */
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent == null ? null : intent.getAction();
+        if (MIC.equals(action)) CallPlugin.press(MIC);
+        else if (DEAFEN.equals(action)) CallPlugin.press(DEAFEN);
+
         if (Build.VERSION.SDK_INT >= 26) {
             NotificationChannel channel = new NotificationChannel(CHANNEL, "Calls", NotificationManager.IMPORTANCE_LOW);
             ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).createNotificationChannel(channel);
@@ -58,6 +65,8 @@ public class CallService extends Service {
             .setContentTitle("You are in a call")
             .setContentText("Tap to go back to it")
             .setContentIntent(open)
+            .addAction(0, "Mute or unmute", button(1, MIC))
+            .addAction(0, "Deafen or hear", button(2, DEAFEN))
             .setOngoing(true);
 
         if (Build.VERSION.SDK_INT >= 30) {
@@ -71,6 +80,12 @@ public class CallService extends Service {
             startForeground(NOTIFICATION_ID, notification.build());
         }
         return START_NOT_STICKY;
+    }
+
+    /** A button on the notification. It comes back to onStartCommand with this action. */
+    private PendingIntent button(int id, String action) {
+        Intent intent = new Intent(this, CallService.class).setAction(action);
+        return PendingIntent.getService(this, id, intent, PendingIntent.FLAG_IMMUTABLE);
     }
 
     @Override

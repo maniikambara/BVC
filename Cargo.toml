@@ -1,8 +1,16 @@
 [workspace]
 resolver = "2"
 members = ["server"]
-# desktop/ is a separate Cargo workspace on purpose: the Tauri crates stay out of the server build.
+# desktop/ has its own workspace, so building the server doesn't pull in Tauri.
 
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
+
+# Hashing passwords and decoding pictures take seconds without optimization, also in tests.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 2

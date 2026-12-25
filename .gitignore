@@ -25,7 +25,7 @@ rustc-ice-*.txt
 
 .env
 
-# Native app shells
+# Desktop and Android apps
 desktop/gen/
 mobile/node_modules/
 mobile/android/
@@ -33,3 +33,8 @@ mobile/android/
 *.key
 *.key.pub
 desktop/version.json
+
+# Reports of design and code tools
+graphify-out/
+.taste-skill/
+.hallmark/

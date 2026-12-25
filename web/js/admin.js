@@ -14,6 +14,27 @@ export async function openAdmin(me) {
 async function refresh() {
   data = await api("GET", "/admin/overview");
   render();
+  api("GET", "/admin/health").then(renderHealth, (e) => {
+    $("admin-health").replaceChildren(h("p", { className: "error" }, `The state of the server could not be loaded: ${e.message}`));
+  });
+}
+
+/** How the server and its media servers are doing. */
+function renderHealth(x) {
+  const { own, cloudflare, turn } = x.sfu;
+  const inCalls = x.calls.reduce((n, c) => n + c.people, 0);
+  const attempts = (s) => `${s.created} connections since the server started${s.failed ? `, ${s.failed} failed` : ""}`;
+  const facts = [
+    ["Online now", `${x.online} ${x.online === 1 ? "person" : "people"}`],
+    ["In calls", inCalls ? `${inCalls} in ${x.calls.length} ${x.calls.length === 1 ? "room" : "rooms"}` : "Nobody"],
+    ["Your own SFU", !own ? "Not set up" : !own.live.reachable ? "Does not answer. New calls use Cloudflare if it is set up"
+      : `${own.live.sessions == null ? "Answers" : `Answers, ${own.live.sessions} media connections open`}. ${attempts(own)}`, own && !own.live.reachable],
+    ["Cloudflare SFU", cloudflare ? `Set up. ${attempts(cloudflare)}` : "Not set up, so there is no fallback"],
+    ["Relay (TURN)", turn ? "Set up" : "Not set up. People behind strict networks may not connect"],
+    ["Messages in 7 days", String(x.messagesThisWeek)],
+    ["Files in the chat", `${(x.fileBytes / 1024 / 1024).toFixed(1)} MB`],
+  ];
+  $("admin-health").replaceChildren(...facts.map(([k, v, bad]) => h("div", {}, h("dt", {}, k), h("dd", { className: bad ? "error-text" : "" }, v))));
 }
 
 /** Send a change, then show the new state. Errors are shown as a toast. */
@@ -32,8 +53,6 @@ async function change(method, path, body) {
 const button = (text, onclick, className = "ghost") => h("button", { type: "button", className, onclick }, text);
 const date = (ms) => (ms ? new Date(ms).toLocaleDateString([], { dateStyle: "medium" }) : "never");
 /** Name and email, for lists where two people may share a name. */
-/** Same name always gets the same colour, as in the call. */
-const hue = (name) => [...name].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 360, 0);
 const label = (u) => `${u.displayName} (${u.email ?? u.username ?? "no email"})`;
 
 function render() {
@@ -44,16 +63,15 @@ function render() {
   $("admin-rooms").replaceChildren(
     ...(data.rooms.length ? data.rooms.map(roomBox) : [h("p", { className: "muted" }, "No rooms yet. Add the first one above.")]));
   $("admin-users").replaceChildren(...accounts.map(accountRow));
-  $("count-waiting").textContent = waiting.length || "";
-  $("count-rooms").textContent = data.rooms.length || "";
-  $("count-users").textContent = accounts.length || "";
+  $("count-waiting").textContent = waiting.length;
+  $("count-rooms").textContent = data.rooms.length;
+  $("count-users").textContent = accounts.length;
 }
 
 function person(u, details) {
   return h("div", { className: "person" },
-    h("span", { className: "mini-avatar", ariaHidden: "true", style: `background:hsl(${hue(u.displayName)} 55% 45%)` },
-      (u.displayName.trim()[0] || "?").toUpperCase()),
-    h("div", { className: "person-text" },
+    avatar({ name: u.displayName, userId: u.id, avatar: u.avatar }),
+    h("div", {},
       h("div", {}, h("strong", {}, u.displayName),
         u.isAdmin && h("span", { className: "tag" }, "Admin"),
         u.disabled && h("span", { className: "tag off" }, "Disabled"),
@@ -137,7 +155,7 @@ function roomBox(room) {
         button("Delete", async () => {
           const yes = await ask({
             title: `Delete ${room.name}?`,
-            text: "Anyone in the room is disconnected. This can't be undone.",
+            text: "Anyone in the room is disconnected, and its chat and files are deleted. This can't be undone.",
             ok: "Delete", danger: true,
           });
           if (yes) change("DELETE", path);
@@ -147,9 +165,11 @@ function roomBox(room) {
         h("button", {
           type: "button", ariaLabel: `Remove ${u.displayName} from ${room.name}`, title: "Remove from room",
           onclick: () => change("DELETE", `${path}/members/${u.id}`),
-        }, "✕"))),
+        }, "\u00d7"))),
       !members.length && h("span", { className: "muted small" }, "Only admins can see this room.")),
-    add);
+    add,
+    h("label", { className: "check" }, h("input", { type: "checkbox", checked: room.adminScreens, onchange: (e) => change("PATCH", path, { adminScreens: e.target.checked }) }),
+      "Only admins can share a screen"));
 }
 
 $("room-form").onsubmit = async (e) => {

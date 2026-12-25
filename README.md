@@ -24,27 +24,43 @@ Rust server only holds the secret SFU tokens and tells everyone in a room who is
 - If your SFU dies in the middle of a call, everyone's client notices the lost media and
   rejoins by itself, which moves the room to Cloudflare.
 
-## Features (web v1)
+## Features
 
-- Accounts: register with an email and password; an admin approves the account before it can log in
-- Password reset by email, over any SMTP provider
-- Rooms: admins create them and add people. Everyone sees only the rooms they were added to, as
-  boxes to click, with who is in the call right now
-- Admin panel: approve or reject accounts, make admins, disable or delete accounts, change emails,
-  create, rename and delete rooms, add and remove people. Also opens during a call
-- Rejoins by itself after a network problem, without showing the person twice
-- Camera/mic preview before joining, mute (`M`) and camera (`V`) toggles
-- Switch microphone, speaker or camera during a call (arrow beside each button); the choice is remembered
-- Screen sharing (with tab/system audio where the browser allows it), shown in a spotlight area, with
-  its own volume
-  - Modes: game/video (1080p, up to 60 fps and 8 Mbps), lighter (720p, up to 60 fps and 4 Mbps), text (1440p 30 fps, 5 Mbps).
-    The browser may capture fewer frames: about 35 fps for a 1080p game in Chrome and Edge on our test PC.
-    Sent as H.264 so the graphics card can encode it. The SFU sends that bitrate to **each** viewer.
-- Speaking indicator, text chat with unread badge, join/leave notices
-- Responsive interface: works on phones (portrait and landscape), tablets and desktops, with large
-  touch targets, notch/safe-area support, keyboard focus outlines, and reduced-motion support
-- Light and dark theme, and a layout for phones, tablets and desktops
-- Windows and Android apps that update themselves
+**Rooms and calls**
+- Admins create rooms and add people. Everyone sees only the rooms they were added to, with who is in
+  the call right now
+- Camera and microphone preview before joining. Rejoins by itself after a network problem
+- Layouts: everyone, gaming, stream focus, minimal. Pin a person or a shared screen, choose the number
+  of columns, hide other people's cameras
+- Several shared screens at once, with presets or your own size, frame rate and bitrate; change what you
+  share without stopping; see who watches; ask someone to share; stop watching to save data
+- A room can allow only admins to share a screen. This stops the button and tracks that say they are a
+  screen; a modified client could still send its screen as a camera
+- In a call: polls, a countdown, a wheel and tic-tac-toe
+
+**People and chat**
+- Friends: search by name or friend code, requests, favourites, block, status (online, idle, busy,
+  invisible), rooms you share, invitations to a room
+- Chat in every room and with friends, also outside a call: reply, edit, delete, mentions, typing,
+  unread counts, formatting, pictures, GIFs you uploaded before, files up to 8 MB, link previews
+- Notifications with a sound, volume, privacy and mute per chat
+
+**Sound**
+- Microphone presets, boost, voice gate, level meter and a test recording, kept per microphone.
+  Push to talk, hold or toggle
+- For each person: volume from 0 to 200 %, left or right, mute for me. Output volume, deafen, quieter
+  screens while someone talks, voices only, voices from where the tiles are
+
+**Settings and account**
+- Themes (device, dark, light, black, midnight, ocean), accent colour, background picture, text size,
+  less motion, less effects, own shortcuts with a warning when two are the same
+- Change your password, see and log out other devices, ask to delete your account
+- Connection quality, ping, loss and jitter, and a report to copy that holds no names or addresses
+- Admin panel: accounts, rooms, and how the SFU is doing
+
+**Not there yet:** background effects other than blur, noise removal beyond what the browser has, a
+quality choice per person (needs simulcast in the SFU), recording, community events. What the SFU
+needs for these is in [docs/BSFU-PANDUAN.md](docs/BSFU-PANDUAN.md) (Indonesian).
 
 ## Setup
 
@@ -91,9 +107,9 @@ Rust server only holds the secret SFU tokens and tells everyone in a room who is
 ## Project layout
 
 ```
-Cargo.toml            workspace of the server; desktop/ is a separate Cargo workspace
+Cargo.toml            workspace of the server
 server/src/
-  main.rs             router, static file serving, CORS
+  main.rs             router, static file serving, security headers
   config.rs           env config (database, own SFU, Cloudflare fallback, TURN)
   db.rs               database connection pool (TLS with CA_CERT)
   auth.rs             accounts, login sessions, login throttling, password resets
@@ -104,17 +120,27 @@ server/src/
   api.rs              /api/config and /api/sessions/* proxy routes (per-session SFU routing)
   ws.rs               /api/rooms/{id}/ws presence, lost connections, track announcements, chat
   state.rs            who is in which room right now (with its SFU), SFU sessions
+  events.rs           /api/events: friends' status, messages and notifications
+  social.rs           friends, blocks, search, invitations, notifications
+  chat.rs, files.rs   messages, uploads
+  preview.rs          link previews (never for addresses in a private network)
+  account.rs          password, logged-in devices, account deletion requests
+  profile.rs          name and picture
+  activities.rs       polls, countdown, wheel, tic-tac-toe
+  limit.rs, security.rs  rate limits, headers and origin checks
 web/
   index.html, css/style.css
   js/sfu.js           WebRTC + SFU client (push / pull / close tracks)
   js/app.js           login, lobby & call UI, reconnecting
+  js/social.js, chat.js, live.js, panel.js   people, chat, live events, the panel in a call
+  js/audio.js, mic.js, gate-worklet.js       what you hear, what you send
+  js/settings.js, prefs.js, hotkeys.js       settings, kept in this browser
+  js/stream.js, quality.js, mini.js          screen sharing, connection, the small window
   js/admin.js         admin panel
   js/api.js           backend requests and small UI helpers
-server/migrations/    SQL to run in your database
+server/migrations/    SQL to run in your database (001 to 004 in order)
 desktop/              Windows app (Tauri 2), with its own Cargo workspace
 mobile/               Android app (Capacitor 6)
-deploy/               docker compose stack for a free cloud VM (BVC + SFU + database + HTTPS)
-Dockerfile            BVC server image
 .github/workflows/    builds and releases both apps
 ```
 
@@ -196,31 +222,13 @@ cd android && ./gradlew installDebug
 - Windows app built without `BVC_SERVER_URL`: it asks for the address once. To change it, restart the
   app and click the address while it says "Connecting…".
 - The installer isn't code-signed, so Windows SmartScreen warns the first time.
+- The Windows app has an icon in the tray: mute, deafen, keep on top, and keep running when the window is
+  closed (off at first). Its shortcuts also work in a game: `Ctrl+Alt+M` mute, `Ctrl+Alt+D` deafen,
+  `Ctrl+Alt+T` hold to talk (with push to talk on), `Ctrl+Alt+B` show or hide. Change them from the tray.
 - The Android app can watch a shared screen but not share its own.
 - A call in the Android app goes on while the phone is locked or another app is open, but the camera
   pauses. If the phone still ends calls, set BVC's battery use to **Unrestricted** in Android's settings.
 - In a phone's browser, locking the screen can still end the call. Use the app there.
-
-## Cloud stack (free VM)
-
-`deploy/` runs everything on one VM with Docker: BVC, **SFU** (the cloud edition of BSFU, in the
-folder `../SFU`), MariaDB (migrations applied on first start) and Caddy (automatic HTTPS). Put the
-`BVC` and `SFU` folders side by side on the VM, then:
-
-```shell
-cd BVC
-cp deploy/.env.cloud.example deploy/.env      # fill in DOMAIN and the passwords
-docker compose -f deploy/docker-compose.yml up -d --build
-```
-
-Open `https://your-domain` and register. Then make that account the first admin:
-
-```shell
-docker compose -f deploy/docker-compose.yml exec bvc bvc-web make-admin you@example.com
-```
-
-The SFU README explains which free clouds can carry the media (it needs UDP:
-Oracle Cloud Always Free works) and which firewall ports to open (TCP 80 and 443, UDP 40000 to 40003).
 
 ## Accounts
 
@@ -233,6 +241,7 @@ Oracle Cloud Always Free works) and which firewall ports to open (TCP 80 and 443
   `bvc-web make-admin EMAIL`. The email address itself isn't verified, so approve people you know.
 - A reset link works once, for one hour, and an account can ask for 3 per hour. Using it logs out
   every device. The reset page answers the same for emails without an account.
+- Changing the password asks for the old one and logs out every other device.
 - Disabling or deleting an account, or removing someone from a room, also ends their call.
 - Admins can join every room. They can't disable, delete or demote themselves, so one is always left.
 
@@ -269,10 +278,23 @@ Everything except `/api/auth/*` needs a login and answers `401` without one.
 | PUT  | `/api/sessions/{id}/tracks/close` | Stop tracks |
 | GET  | `/api/sessions/{id}` | Session state |
 | WS   | `/api/rooms/{id}/ws?client=…&rejoin=…` | Room presence / signaling |
+| PATCH | `/api/me` | Name, about, status, colour |
+| POST | `/api/me/password`, `/api/me/delete` | Change the password; ask an admin to delete the account |
+| GET, DELETE | `/api/me/sessions`, `/api/me/sessions/{id}` | Logged-in devices |
+| GET | `/api/users?q=`, `/api/users/{id}` | Search, one profile |
+| GET, PUT, PATCH, DELETE | `/api/friends`, `/api/friends/{id}` | Friends and requests |
+| PUT, DELETE | `/api/blocks/{id}` | Block, unblock |
+| GET, DELETE, PUT | `/api/notifications`, `/api/notifications/read` | Notifications |
+| GET, POST | `/api/chat/{room or dm}/{id}` | Messages; `PUT …/read`, `PUT …/files?name=`, `POST …/gifs` |
+| PATCH, DELETE | `/api/messages/{id}` | Edit or delete a message |
+| GET | `/api/files/{id}`, `/api/preview?url=` | A file you may see, a link preview |
+| POST | `/api/rooms/{id}/invites/{user}` | Invite a friend who may join the room |
+| WS | `/api/events` | Status, messages and notifications |
+| GET | `/api/admin/health` | People online, calls, SFU |
 | GET  | `/api/admin/overview` | All accounts and rooms (admins only, like the rest below) |
 | PATCH, DELETE | `/api/admin/users/{id}` | `approve`, `isAdmin`, `disabled`, `email`; or delete |
 | POST | `/api/admin/rooms` | Create a room (`name`) |
-| PATCH, DELETE | `/api/admin/rooms/{id}` | Rename (`name`) or delete |
+| PATCH, DELETE | `/api/admin/rooms/{id}` | `name`, `adminScreens`; or delete |
 | PUT, DELETE | `/api/admin/rooms/{id}/members/{user}` | Give or take away access |
 
 WebSocket messages (JSON, `type` field):
@@ -283,15 +305,23 @@ server → client `welcome`, `peer-joined`, `peer-replaced`, `peer-updated`, `pe
 An SFU session can only be changed by the account that created it. Who is in a call lives in memory;
 after a server restart everyone rejoins by themselves.
 
+### Where things are stored
+
+- On the server: the display name, and the profile picture (a 256x256 PNG that the server makes
+  from what you upload, so metadata and hidden data in the file are dropped). Pictures are only
+  served to signed-in accounts. Run `server/migrations/003_profile.sql` once.
+- On the server too: friends, blocks, messages, notifications, and files in the chat. Files are kept in the
+  database under random names, checked by content, and only served to people who can read that chat. Run
+  `server/migrations/004_social.sql` once.
+- On this device only: everything in Settings, the volume of each person and the output volume.
+  Volumes are kept by account, so a new name keeps them. "Mute for me" and deafen last until the page
+  closes, and nothing about them is sent to anyone: they never change what others hear.
+
 ## TODO:
 
-- Changing a password while logged in
 - Automatically set first registered user as an admin
-- Speaker selection, simulcast
-- Making admin user can access admin panel without disconnecting/opening new tab
+- Simulcast
 - Test higher bit-rate limit
-- Test the Windows and Android apps on real devices; macOS and Linux desktop builds
-- Android screen sharing (needs a native screen-capture plugin)
-- Volume for each person's voice
-- Android: own app icon
-- Store message and allow user to send message without joining the voice room
+- Desktop app for macOS and Linux
+- Android: screen sharing, own app icon
+- Quality per person, recording, community events

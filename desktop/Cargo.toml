@@ -2,19 +2,25 @@
 name = "bvc-desktop"
 version = "0.1.0"
 edition = "2021"
-description = "BVC desktop app: a native window around the BVC web client"
+description = "BVC desktop app: a window around the BVC web client"
 
-# Its own workspace, so the server's Cargo.lock and `cargo build` do not pull in the Tauri crates.
+# Its own workspace, so building the server doesn't pull in Tauri.
 [workspace]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-serde_json = "1" # used by tauri when the updater has settings
-tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = "s"

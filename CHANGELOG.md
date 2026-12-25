@@ -1,10 +1,78 @@
 # Changelog
 
-Changes to BVC, newest first. Entries are grouped by date, with the commit each change came in and the release tag if there is one.
+Changes to BVC, newest first. Entries are grouped by date, with the commit each change came in and
+the release tag if there is one.
 
 ## Unreleased
 
-Speaker choice, screen volume, admin panel during a call, smoother game sharing
+Friends, chat, security review and a new layout. **Run `004_social.sql` before you start this version.**
+
+### Added
+
+- Friends, status, blocking, invitations, private messages, room chat that stays, files, mentions, link
+  previews, notifications.
+- Activities in a call, layouts, pinning, several shared screens with own settings, connection quality,
+  left/right per person, quieter screens while someone talks, more themes, own shortcuts.
+- Change the password, logged-in devices, account deletion requests, SFU health for admins.
+- Windows: tray icon, keep on top, shortcuts that work in other windows. Links open in the browser.
+- Android: mute and deafen on the notification of a call.
+
+### Changed
+
+- The lobby is built around the rooms, chat opens beside them, and call buttons have a visible name. The
+  colours are the same.
+
+### Security
+
+- Content security policy and other headers; no requests from other websites (CORS is gone); WebSockets check
+  the origin.
+- Limits on requests, messages and uploads. Logging out a device or an account also ends its call.
+- The Android app only downloads updates over https.
+
+Microphone processing and push to talk
+
+### Added
+
+- Microphone presets, boost, voice gate (automatic or manual threshold, with 250 ms hold and 5 ms
+  look-ahead), meter with gate state, 4 second test recording. Settings are kept per microphone.
+- Push to talk in the page: hold or toggle, own key, release delay, optional tones. Others are not
+  told when the key is up; they hear silence.
+
+### Changed
+
+- The microphone sent to the call now passes through an AudioWorklet when available; echo, noise and
+  gain switches moved from global settings to per microphone.
+
+### Earlier changes in this release
+
+Profile pictures, per-person volume, settings
+
+### Added
+
+- Profile picture: upload a JPG, PNG or WebP, move and zoom it in a crop dialog, remove it again.
+  The server checks the content, not the file name (at most 4096x4096, at least 32x32, 2 MB), turns it
+  upright, cuts it square, scales it to 256x256 and stores a new PNG, so metadata and anything hidden in
+  the file are dropped. Ten changes per account per ten minutes. Run `003_profile.sql`.
+- Pictures on tiles, in chat, in the room list, in the lobby header and in the admin panel; they and
+  name changes reach people already in the call at once (`peer-updated`).
+- Display name can be changed (the email and login stay).
+- Settings dialog (gear button): profile, audio, video, appearance.
+- Volume for each person (0 to 200 %) and "Mute for me" on every tile; the volume of a shared screen
+  uses the same mixer and now also goes up to 200 %. Output volume, deafen (`D`, optionally with the
+  microphone), echo cancellation, noise suppression and automatic gain switches, a microphone level
+  bar, a warning when talking while muted, and a switch to hide other people's cameras.
+- Themes: black (AMOLED); accent colour, text size, less motion, less effects.
+- Full screen and picture in picture on a shared screen; a message when someone starts or stops sharing.
+
+### Changed
+
+- `GET /api/rooms` lists `people` as `{ userId, name, avatar }` instead of plain names. Peers and chat
+  messages carry `userId` and `avatar`.
+- The old per-name screen volume in localStorage is read once as a starting level.
+
+### Earlier in this release
+
+Speaker choice, screen volume, admin panel during a call
 
 ### Added
 
@@ -12,27 +80,6 @@ Speaker choice, screen volume, admin panel during a call, smoother game sharing
   and the default speaker takes over while yours is unplugged. Phones choose the speaker themselves.
 - Volume slider and mute button on a shared screen that has sound. Remembered for each person.
 - Admins can open the admin panel during a call. It takes the place of the videos, and the call goes on.
-- Windows app (`desktop/`, Tauri 2) and Android app (`mobile/`, Capacitor 6) that open your BVC server
-  in a native window, with a GitHub workflow that builds the installer and the APK.
-- `deploy/`: docker compose stack for a free cloud VM (BVC, SFU, MariaDB, Caddy HTTPS) and a
-  `Dockerfile` for the server.
-
-### Changed
-
-- On a slow connection, a shared game gets blurrier instead of smaller or choppier.
-- New interface design: responsive layouts for phones, tablets and desktops, bottom call controls on
-  phones, a two-column login page, safe-area support for notches, keyboard focus outlines, larger touch
-  targets, and reduced-motion support.
-- The screen share button is hidden where the browser or WebView cannot capture the screen.
-- Second design pass: light and dark themes (follows the system, with a toggle in the lobby and admin
-  headers), self-hosted Inter font, greeting and room cards with avatars and live status, loading
-  skeletons, call timer, floating call controls, avatars and counts in the admin panel, password show
-  and hide button, and loading spinners on buttons.
-
-### Fixed
-
-- A shared game no longer looks like a slideshow. It ran at about 10 fps and in a small size for the
-  first half minute, also on a fast connection.
 
 ## 2026-12-17, v0.1.0
 

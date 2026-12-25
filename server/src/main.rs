@@ -1,21 +1,34 @@
+mod account;
+mod activities;
 mod admin;
 mod api;
 mod auth;
+mod chat;
 mod config;
 mod db;
+mod events;
+mod files;
+mod limit;
 mod mail;
+mod preview;
+mod profile;
 mod rooms;
+mod security;
 mod sfu;
+mod social;
 mod state;
 mod ws;
 
+use std::sync::Arc;
+
 use anyhow::Context;
 use axum::{
-    routing::{get, patch, post, put},
+    extract::DefaultBodyLimit,
+    middleware,
+    routing::{delete, get, patch, post, put},
     Router,
 };
 use tower_http::{
-    cors::CorsLayer,
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
 };
@@ -50,11 +63,17 @@ async fn main() -> anyhow::Result<()> {
     }
 
     match &cfg.smtp {
-        Some(s) => tracing::info!("password reset emails: {}:{} ({:?})", s.host, s.port, s.security),
+        Some(s) => tracing::info!(
+            "password reset emails: {}:{} ({:?})",
+            s.host,
+            s.port,
+            s.security
+        ),
         None => tracing::warn!("password reset emails are off (SMTP_HOST is not set)"),
     }
     let auth = auth::Auth::new(pool, &cfg)?;
-    let state = state::AppState::new(sfu::SfuClient::new(&cfg), auth);
+    let previews = cfg.link_previews.then(preview::client);
+    let state = state::AppState::new(sfu::SfuClient::new(&cfg), auth, previews);
 
     // Drop expired logins and old login attempts once an hour.
     let cleanup = state.clone();
@@ -63,6 +82,8 @@ async fn main() -> anyhow::Result<()> {
         loop {
             every.tick().await;
             cleanup.auth.cleanup().await;
+            cleanup.limits.cleanup();
+            chat::cleanup(&cleanup).await;
         }
     });
 
@@ -71,38 +92,97 @@ async fn main() -> anyhow::Result<()> {
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/me", get(auth::me))
+        .route("/me", patch(profile::update))
+        .route(
+            "/me/avatar",
+            put(profile::set_avatar)
+                .layer(DefaultBodyLimit::max(profile::MAX_UPLOAD))
+                .delete(profile::remove_avatar),
+        )
+        .route("/me/password", post(account::change_password))
+        .route(
+            "/me/sessions",
+            get(account::sessions).delete(account::end_other_sessions),
+        )
+        .route("/me/sessions/{id}", delete(account::end_session))
+        .route("/me/delete", post(account::delete))
+        .route("/me/gifs", get(chat::my_gifs))
+        .route("/users", get(social::search))
+        .route("/users/{id}", get(social::profile))
+        .route("/users/{id}/avatar", get(profile::avatar))
+        .route("/friends", get(social::list))
+        .route(
+            "/friends/{id}",
+            put(social::add).patch(social::pin).delete(social::remove),
+        )
+        .route("/blocks/{id}", put(social::block).delete(social::unblock))
+        .route(
+            "/notifications",
+            get(social::notifications).delete(social::notifications_clear),
+        )
+        .route("/notifications/read", put(social::notifications_read))
+        .route("/chat", get(chat::overview))
+        .route("/chat/{kind}/{id}", get(chat::history).post(chat::send))
+        .route("/chat/{kind}/{id}/read", put(chat::read))
+        .route("/chat/{kind}/{id}/gifs", post(chat::reuse_gif))
+        .route(
+            "/chat/{kind}/{id}/files",
+            put(chat::upload).layer(DefaultBodyLimit::max(files::MAX_UPLOAD)),
+        )
+        .route("/messages/{id}", patch(chat::edit).delete(chat::delete))
+        .route("/files/{id}", get(chat::file))
+        .route("/preview", get(preview::preview))
+        .route("/events", get(events::handler))
         .route("/auth/forgot", post(auth::forgot))
         .route("/auth/reset", post(auth::reset))
         .route("/admin/overview", get(admin::overview))
-        .route("/admin/users/{id}", patch(admin::update_user).delete(admin::delete_user))
+        .route("/admin/health", get(admin::health))
+        .route(
+            "/admin/users/{id}",
+            patch(admin::update_user).delete(admin::delete_user),
+        )
         .route("/admin/rooms", post(admin::create_room))
-        .route("/admin/rooms/{id}", patch(admin::rename_room).delete(admin::delete_room))
+        .route(
+            "/admin/rooms/{id}",
+            patch(admin::update_room).delete(admin::delete_room),
+        )
         .route(
             "/admin/rooms/{room}/members/{user}",
             put(admin::add_member).delete(admin::remove_member),
         )
         .route("/rooms", get(rooms::list))
+        .route("/rooms/{id}/members", get(rooms::members))
+        .route("/rooms/{id}/invites/{user}", post(social::invite))
         .route("/config", get(api::config))
         .route("/sessions/new", post(api::new_session))
         .route("/sessions/{id}", get(api::get_session))
         .route("/sessions/{id}/tracks/new", post(api::new_tracks))
         .route("/sessions/{id}/renegotiate", put(api::renegotiate))
         .route("/sessions/{id}/tracks/close", put(api::close_tracks))
-        .route("/rooms/{room}/ws", get(ws::ws_handler));
+        .route("/rooms/{id}/ws", get(ws::ws_handler))
+        .fallback(|| async { axum::http::StatusCode::NOT_FOUND });
 
     // Web client: any unknown path (e.g. /room/abc) falls back to index.html.
     let index = format!("{}/index.html", cfg.web_dir);
     let static_files = ServeDir::new(&cfg.web_dir).fallback(ServeFile::new(index));
 
+    let policy = Arc::new(security::Policy {
+        public_host: cfg
+            .public_url
+            .as_deref()
+            .and_then(|u| u.split_once("://"))
+            .map(|(_, h)| h.to_string()),
+        trust_proxy: cfg.trust_proxy,
+    });
     let app = Router::new()
         .nest("/api", api)
         .fallback_service(static_files)
-        // Permissive CORS never includes cookies, so other sites can't act as a logged-in user.
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn_with_state(policy, security::guard))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
-    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], cfg.port));
+    // On a server behind a proxy, BIND_ADDR=127.0.0.1 keeps people from going around the proxy.
+    let addr = std::net::SocketAddr::new(cfg.bind, cfg.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("listening on http://localhost:{}", cfg.port);
     axum::serve(
@@ -124,7 +204,10 @@ async fn make_admin(pool: &sqlx::MySqlPool, email: &str) -> anyhow::Result<()> {
     .execute(pool)
     .await?
     .rows_affected();
-    anyhow::ensure!(found == 1, "no account uses {email}; create it in the web app first");
+    anyhow::ensure!(
+        found == 1,
+        "no account uses {email}; create it in the web app first"
+    );
     println!("{email} is now an admin. Log out and in again if you were already logged in.");
     Ok(())
 }

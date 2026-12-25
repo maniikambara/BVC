@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::activities::Activities;
 use crate::auth::Auth;
+use crate::events::Hub;
+use crate::limit::Limiter;
 use crate::sfu::{Backend, SfuClient};
 
 pub type Shared = Arc<AppState>;
@@ -26,6 +29,11 @@ pub struct SfuSession {
 pub struct AppState {
     pub auth: Auth,
     pub sfu: SfuClient,
+    /// Open pages of signed-in accounts.
+    pub hub: Hub,
+    pub limits: Limiter,
+    /// Fetches pages for link previews. None when that is off.
+    pub previews: Option<reqwest::Client>,
     /// Rooms with someone in them. Lock this before `sessions` when both are needed.
     pub rooms: Mutex<HashMap<RoomId, Room>>,
     /// SFU session ids created through this server, and who owns each. Requests
@@ -36,10 +44,13 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(sfu: SfuClient, auth: Auth) -> Shared {
+    pub fn new(sfu: SfuClient, auth: Auth, previews: Option<reqwest::Client>) -> Shared {
         Arc::new_cyclic(|this| Self {
             auth,
             sfu,
+            hub: Hub::default(),
+            limits: Limiter::default(),
+            previews,
             rooms: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             this: this.clone(),
@@ -87,20 +98,77 @@ impl AppState {
     /// Stop all media of an SFU session, in the background. Browsers normally close their
     /// side themselves; this covers lost connections and people who were removed.
     pub fn end_session(&self, backend: Backend, id: String) {
-        let Some(state) = self.this.upgrade() else { return };
+        let Some(state) = self.this.upgrade() else {
+            return;
+        };
         tokio::spawn(async move { state.sfu.end_session(backend, &id).await });
+    }
+
+    /// An account changed its name or picture: show it to everyone who is in a call with them.
+    /// `avatar` is `None` to leave the picture alone, `Some(None)` to remove it.
+    pub fn update_profile(&self, user_id: u64, name: Option<&str>, avatar: Option<Option<String>>) {
+        let mut rooms = self.rooms.lock().unwrap();
+        for room in rooms.values_mut() {
+            let mut changed = vec![];
+            for peer in room.peers.values_mut().filter(|p| p.user_id == user_id) {
+                if let Some(name) = name {
+                    peer.info.username = name.to_string();
+                }
+                if let Some(avatar) = &avatar {
+                    peer.info.avatar = avatar.clone();
+                }
+                changed.push(peer.info.clone());
+            }
+            for info in changed {
+                room.broadcast(
+                    &json!({ "type": "peer-updated", "peer": info }).to_string(),
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Keep the rights of people who are in a call right now up to date.
+    pub fn set_admin(&self, user_id: u64, is_admin: bool) {
+        for room in self.rooms.lock().unwrap().values_mut() {
+            for peer in room.peers.values_mut().filter(|p| p.user_id == user_id) {
+                peer.is_admin = is_admin;
+            }
+        }
+    }
+
+    pub fn set_admin_screens(&self, room: RoomId, only_admins: bool) {
+        if let Some(room) = self.rooms.lock().unwrap().get_mut(&room) {
+            room.admin_screens = only_admins;
+            let msg = json!({ "type": "room-changed", "adminScreens": only_admins });
+            room.broadcast(&msg.to_string(), None);
+        }
+    }
+
+    /// Some logins of an account ended: forget them, and close their pages and calls. Change the
+    /// database first.
+    pub fn end_logins(&self, user_id: u64, which: impl Fn(u64) -> bool, message: &str) {
+        self.auth.forget_cached();
+        self.hub.close(user_id, &which);
+        self.kick_where(|_, p| p.user_id == user_id && which(p.session), message);
     }
 
     /// Remove people from calls. `None` means any user / any room.
     pub fn kick(&self, user_id: Option<u64>, room_id: Option<RoomId>, message: &str) {
+        self.kick_where(
+            |room, p| room_id.is_none_or(|r| r == room) && user_id.is_none_or(|u| u == p.user_id),
+            message,
+        );
+    }
+
+    fn kick_where(&self, which: impl Fn(RoomId, &Peer) -> bool, message: &str) {
         let mut rooms = self.rooms.lock().unwrap();
         let targets: Vec<(RoomId, String)> = rooms
             .iter()
-            .filter(|(id, _)| room_id.is_none_or(|r| r == **id))
             .flat_map(|(id, room)| {
                 room.peers
                     .iter()
-                    .filter(|(_, p)| user_id.is_none_or(|u| u == p.user_id))
+                    .filter(|(_, p)| which(*id, p))
                     .map(|(peer_id, _)| (*id, peer_id.clone()))
             })
             .collect();
@@ -109,7 +177,10 @@ impl AppState {
                 peer.bye("removed", message);
             }
             if let Some(room) = rooms.get(&room_id) {
-                room.broadcast(&json!({ "type": "peer-left", "peerId": peer_id }).to_string(), None);
+                room.broadcast(
+                    &json!({ "type": "peer-left", "peerId": peer_id }).to_string(),
+                    None,
+                );
             }
         }
     }
@@ -121,10 +192,16 @@ pub struct Room {
     /// The SFU this room's media runs on. Everyone in a room must use the same SFU,
     /// since tracks can't be pulled across SFUs. Cleared when the room empties.
     pub backend: Option<Backend>,
+    /// Only admins may share their screen here.
+    pub admin_screens: bool,
+    pub activities: Activities,
 }
 
 pub struct Peer {
     pub user_id: u64,
+    /// The login it belongs to.
+    pub session: u64,
+    pub is_admin: bool,
     /// Random id of the browser tab, the same when it reconnects.
     pub client: String,
     pub info: PeerInfo,
@@ -159,12 +236,21 @@ pub struct TrackInfo {
 #[serde(rename_all = "camelCase")]
 pub struct PeerInfo {
     pub id: String,
+    /// The account, so a picture can be fetched and the same person recognised after a rejoin.
+    pub user_id: u64,
     /// The account's display name.
     pub username: String,
+    /// Fingerprint of the profile picture, `None` without one.
+    pub avatar: Option<String>,
     pub session_id: Option<String>,
     pub tracks: Vec<TrackInfo>,
     pub mic_on: bool,
     pub cam_on: bool,
+    pub deafened: bool,
+    /// How good they say their connection is, from 1 (poor) to 4 (excellent). 0 is unknown.
+    pub quality: u8,
+    /// Peers whose shared screen they have open.
+    pub watching: Vec<String>,
     /// Their connection dropped and they may still come back.
     pub reconnecting: bool,
 }

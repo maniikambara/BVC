@@ -114,6 +114,8 @@ public class Updater extends BroadcastReceiver {
     }
 
     private static byte[] read(String address) throws IOException {
+        // Over http, anyone on the same Wi-Fi could answer with something else.
+        if (!address.startsWith("https://")) throw new IOException("Not an https address");
         HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
         connection.setConnectTimeout(10000);
         connection.setReadTimeout(20000);

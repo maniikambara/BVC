@@ -59,6 +59,10 @@ pub struct Config {
     /// Cloudflare TURN key (independent of which SFU carries the media).
     pub cf_turn_key_id: Option<String>,
     pub cf_turn_key_token: Option<String>,
+    /// Fetch pages that are linked in the chat, to show their title.
+    pub link_previews: bool,
+    /// Address to listen on.
+    pub bind: std::net::IpAddr,
     pub port: u16,
     pub web_dir: String,
 }
@@ -94,7 +98,10 @@ fn smtp_from_env() -> Result<Option<SmtpConfig>> {
         .transpose()
         .context("SMTP_PORT must be a number")?
         .unwrap_or(587);
-    let security = match opt_env("SMTP_SECURITY").map(|s| s.to_lowercase()).as_deref() {
+    let security = match opt_env("SMTP_SECURITY")
+        .map(|s| s.to_lowercase())
+        .as_deref()
+    {
         None | Some("auto") if port == 465 => SmtpSecurity::Tls,
         None | Some("auto" | "starttls") => SmtpSecurity::StartTls,
         Some("tls" | "ssl") => SmtpSecurity::Tls,
@@ -120,9 +127,8 @@ impl Config {
         let own_base = opt_env("SFU_BASE_URL");
         let own_sfu = match own_base {
             Some(_) => Some(
-                creds(own_base, "SFU_APP_ID", "SFU_APP_TOKEN")?.context(
-                    "SFU_BASE_URL is set, so SFU_APP_ID and SFU_APP_TOKEN are required",
-                )?,
+                creds(own_base, "SFU_APP_ID", "SFU_APP_TOKEN")?
+                    .context("SFU_BASE_URL is set, so SFU_APP_ID and SFU_APP_TOKEN are required")?,
             ),
             None => {
                 if opt_env("SFU_APP_ID").is_some() || opt_env("SFU_APP_TOKEN").is_some() {
@@ -142,8 +148,9 @@ impl Config {
             );
         }
 
-        let required =
-            |name: &str| opt_env(name).with_context(|| format!("{name} is not set (see .env.example)"));
+        let required = |name: &str| {
+            opt_env(name).with_context(|| format!("{name} is not set (see .env.example)"))
+        };
         let db = DbConfig {
             host: required("DB_HOST")?,
             port: opt_env("DB_PORT")
@@ -178,6 +185,12 @@ impl Config {
             cf_sfu,
             cf_turn_key_id: opt_env("CF_TURN_KEY_ID"),
             cf_turn_key_token: opt_env("CF_TURN_KEY_TOKEN"),
+            link_previews: !matches!(opt_env("LINK_PREVIEWS").as_deref(), Some("0" | "false")),
+            bind: opt_env("BIND_ADDR")
+                .map(|a| a.parse())
+                .transpose()
+                .context("BIND_ADDR must be an IP address")?
+                .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()),
             port: opt_env("PORT")
                 .map(|p| p.parse())
                 .transpose()

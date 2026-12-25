@@ -1,4 +1,4 @@
-//! Accounts and login sessions.
+//! Registering, logging in and login sessions.
 //!
 //! The browser holds a random token in an HttpOnly cookie; the database only stores its
 //! SHA-256. Handlers that need a signed-in user take an [`AuthUser`] argument, and admin
@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -26,15 +26,22 @@ use sqlx::MySqlPool;
 use tokio::sync::Semaphore;
 
 use crate::config::Config;
+use crate::limit::ip_key;
 use crate::mail::Mailer;
 use crate::state::Shared;
 
 const COOKIE: &str = "bvc_session";
 const SESSION_DAYS: u32 = 30;
 /// Failed logins allowed per 15 minutes before answering 429.
-const MAX_FAILS_PER_EMAIL: i64 = 10;
+/// For one email from one address: stops guessing without locking the owner out elsewhere.
+const MAX_FAILS_PER_PAIR: i64 = 10;
 const MAX_FAILS_PER_IP: i64 = 30;
+/// For one email from anywhere, against guessing from many addresses.
+const MAX_FAILS_PER_EMAIL: i64 = 100;
 const MAX_RESETS_PER_HOUR: i64 = 3;
+const HOUR: Duration = Duration::from_secs(3600);
+/// Passwords waiting to be hashed. More than this means someone is flooding the server.
+const MAX_HASHES_WAITING: usize = 32;
 /// How long a checked session is trusted without asking the database again. Starting a
 /// call makes many requests in a row, and the database may be far away.
 const CACHE_TTL: Duration = Duration::from_secs(30);
@@ -54,6 +61,7 @@ pub struct Auth {
     cache_version: AtomicU64,
     /// Argon2 is deliberately heavy, so only a few hashes run at once.
     hash_slots: Semaphore,
+    hashes_waiting: AtomicUsize,
     /// Checked when the account doesn't exist, so both cases take equally long.
     dummy_hash: String,
 }
@@ -68,6 +76,7 @@ impl Auth {
             cache: Mutex::new(HashMap::new()),
             cache_version: AtomicU64::new(0),
             hash_slots: Semaphore::new(4),
+            hashes_waiting: AtomicUsize::new(0),
             dummy_hash: hash_password("not a real password")
                 .map_err(|e| anyhow::anyhow!("argon2: {e}"))?,
         })
@@ -80,8 +89,21 @@ impl Auth {
             }
         }
         let version = self.version();
-        let row: Option<(u64, u64, Option<String>, String, bool)> = sqlx::query_as(
-            "SELECT s.id, u.id, u.email, u.display_name, u.is_admin
+        type Row = (
+            u64,
+            u64,
+            Option<String>,
+            String,
+            Option<String>,
+            bool,
+            Option<String>,
+            String,
+            String,
+            String,
+        );
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT s.id, u.id, u.email, u.display_name, u.avatar_version, u.is_admin,
+                    u.friend_code, u.bio, u.accent, u.status
              FROM user_sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = ? AND s.revoked_at IS NULL
                AND s.expires_at > NOW(3)
@@ -90,7 +112,19 @@ impl Auth {
         .bind(&token[..])
         .fetch_optional(&self.db)
         .await?;
-        let Some((session_id, id, email, display_name, is_admin)) = row else {
+        let Some((
+            session_id,
+            id,
+            email,
+            display_name,
+            avatar,
+            is_admin,
+            code,
+            bio,
+            accent,
+            status,
+        )) = row
+        else {
             self.cache.lock().unwrap().remove(token);
             return Ok(None);
         };
@@ -103,7 +137,18 @@ impl Auth {
         .execute(&self.db)
         .await?;
 
-        let user = AuthUser { id, email: email.unwrap_or_default(), display_name, is_admin };
+        let user = AuthUser {
+            id,
+            session_id,
+            email: email.unwrap_or_default(),
+            display_name,
+            avatar,
+            is_admin,
+            friend_code: code.unwrap_or_default(),
+            bio,
+            accent,
+            status,
+        };
         let mut cache = self.cache.lock().unwrap();
         if self.version() == version {
             cache.insert(*token, (user.clone(), Instant::now()));
@@ -123,16 +168,53 @@ impl Auth {
         cache.clear();
     }
 
+    /// Whether this login still counts, straight from the database.
+    pub async fn session_works(&self, session_id: u64) -> bool {
+        let row: Result<Option<(u64,)>, _> = sqlx::query_as(
+            "SELECT s.id FROM user_sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.id = ? AND s.revoked_at IS NULL AND s.expires_at > NOW(3) AND u.is_disabled = 0",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.db)
+        .await;
+        matches!(row, Ok(Some(_)))
+    }
+
+    pub async fn password_matches(
+        &self,
+        user_id: u64,
+        password: String,
+    ) -> Result<bool, AuthError> {
+        if password.chars().count() > 128 {
+            return Ok(false);
+        }
+        let row: Option<(Vec<u8>,)> =
+            sqlx::query_as("SELECT password_hash FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(&self.db)
+                .await?;
+        let Some((stored,)) = row else {
+            return Ok(false);
+        };
+        let stored = String::from_utf8_lossy(&stored).into_owned();
+        self.heavy(move || verify_password(&password, &stored))
+            .await
+    }
+
     /// Email a reset link if `email` belongs to a usable account.
     async fn send_reset(&self, email: &str) -> anyhow::Result<()> {
-        let Some(mailer) = &self.mailer else { return Ok(()) };
+        let Some(mailer) = &self.mailer else {
+            return Ok(());
+        };
         let account: Option<(u64, String)> = sqlx::query_as(
             "SELECT id, display_name FROM users WHERE email = ? AND is_disabled = 0",
         )
         .bind(email)
         .fetch_optional(&self.db)
         .await?;
-        let Some((user_id, name)) = account else { return Ok(()) };
+        let Some((user_id, name)) = account else {
+            return Ok(());
+        };
 
         let token = new_token();
         // Insert first and count after, so parallel requests all count towards the limit.
@@ -174,8 +256,12 @@ impl Auth {
         Ok(())
     }
 
-    /// Create a login session and return the Set-Cookie value.
-    async fn start_session(&self, user_id: u64, client: &Client) -> Result<String, AuthError> {
+    /// Create a login session. Returns the Set-Cookie value and the hash of its token.
+    async fn start_session(
+        &self,
+        user_id: u64,
+        client: &Client,
+    ) -> Result<(String, TokenHash), AuthError> {
         let token = new_token();
 
         sqlx::query(
@@ -189,7 +275,10 @@ impl Auth {
         .bind(&client.user_agent)
         .execute(&self.db)
         .await?;
-        Ok(cookie(&token, SESSION_DAYS * 86_400, client.https))
+        Ok((
+            cookie(&token, SESSION_DAYS * 86_400, client.https),
+            hash_token(&token),
+        ))
     }
 
     /// Run a password hash/verify off the async threads, a few at a time.
@@ -197,11 +286,28 @@ impl Auth {
         &self,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, AuthError> {
-        let _slot = self.hash_slots.acquire().await.map_err(|_| AuthError::Internal)?;
-        tokio::task::spawn_blocking(f).await.map_err(|_| AuthError::Internal)
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let before = self.hashes_waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.hashes_waiting);
+        if before >= MAX_HASHES_WAITING {
+            return Err(AuthError::Slow("The server is busy. Try again in a moment"));
+        }
+        let _slot = self
+            .hash_slots
+            .acquire()
+            .await
+            .map_err(|_| AuthError::Internal)?;
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|_| AuthError::Internal)
     }
 
-    async fn hash(&self, password: String) -> Result<String, AuthError> {
+    pub async fn hash(&self, password: String) -> Result<String, AuthError> {
         self.heavy(move || hash_password(&password))
             .await?
             .map_err(|_| AuthError::Internal)
@@ -217,6 +323,7 @@ impl Auth {
             "DELETE FROM user_sessions WHERE expires_at < NOW(3)",
             "DELETE FROM login_attempts WHERE created_at < NOW(3) - INTERVAL 1 DAY",
             "DELETE FROM password_resets WHERE created_at < NOW(3) - INTERVAL 1 DAY",
+            "DELETE FROM notifications WHERE created_at < NOW(3) - INTERVAL 30 DAY",
         ] {
             if let Err(e) = sqlx::query(sql).execute(&self.db).await {
                 tracing::warn!("auth cleanup failed: {e}");
@@ -240,6 +347,11 @@ pub enum AuthError {
     EmailOff,
     BadResetLink,
     TooManyAttempts,
+    TooManyChanges,
+    /// Not allowed, with the reason.
+    Forbidden(&'static str),
+    /// Too often, with the reason.
+    Slow(&'static str),
     Database(sqlx::Error),
     Internal,
 }
@@ -266,6 +378,8 @@ impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
         let (status, msg) = match self {
             Self::BadInput(m) => (StatusCode::BAD_REQUEST, m),
+            Self::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+            Self::Slow(m) => (StatusCode::TOO_MANY_REQUESTS, m),
             Self::NotSignedIn => (StatusCode::UNAUTHORIZED, "please log in"),
             Self::WrongCredentials => (StatusCode::UNAUTHORIZED, "Wrong email or password"),
             Self::Disabled => (StatusCode::FORBIDDEN, "This account is disabled"),
@@ -275,7 +389,10 @@ impl IntoResponse for AuthError {
             ),
             Self::NotAdmin => (StatusCode::FORBIDDEN, "Only admins can do that"),
             Self::EmailTaken => (StatusCode::CONFLICT, "That email already has an account"),
-            Self::RoomNameTaken => (StatusCode::CONFLICT, "There is already a room with that name"),
+            Self::RoomNameTaken => (
+                StatusCode::CONFLICT,
+                "There is already a room with that name",
+            ),
             Self::NotFound => (StatusCode::NOT_FOUND, "That no longer exists"),
             Self::EmailOff => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -289,9 +406,16 @@ impl IntoResponse for AuthError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many failed logins. Try again in 15 minutes",
             ),
+            Self::TooManyChanges => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "You changed your picture too often. Try again in a few minutes",
+            ),
             Self::Database(e) => {
                 tracing::error!("database error: {e}");
-                (StatusCode::SERVICE_UNAVAILABLE, "The database is not available right now")
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The database is not available right now",
+                )
             }
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong"),
         };
@@ -305,18 +429,34 @@ impl IntoResponse for AuthError {
 #[derive(Clone, Debug)]
 pub struct AuthUser {
     pub id: u64,
+    /// The login this request belongs to.
+    pub session_id: u64,
     pub email: String,
     pub display_name: String,
+    /// Fingerprint of the profile picture, `None` without one.
+    pub avatar: Option<String>,
     pub is_admin: bool,
+    /// What friends type to find this account.
+    pub friend_code: String,
+    pub bio: String,
+    /// Name of the profile colour, empty for the usual one.
+    pub accent: String,
+    /// online, idle, busy, dnd or invisible.
+    pub status: String,
 }
 
 impl AuthUser {
-    fn json(&self) -> serde_json::Value {
+    pub fn json(&self) -> serde_json::Value {
         json!({ "user": {
             "id": self.id,
             "email": self.email,
             "displayName": self.display_name,
+            "avatar": self.avatar,
             "isAdmin": self.is_admin,
+            "friendCode": self.friend_code,
+            "bio": self.bio,
+            "accent": self.accent,
+            "status": self.status,
         } })
     }
 }
@@ -358,6 +498,10 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn clear_cookie(&self) -> String {
+        cookie("", 0, self.https)
+    }
+
     /// Same byte format as MySQL's INET6_ATON().
     fn ip_bytes(&self) -> Option<Vec<u8>> {
         self.ip.map(|ip| match ip {
@@ -370,7 +514,10 @@ impl Client {
 impl FromRequestParts<Shared> for Client {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Shared,
+    ) -> Result<Self, Self::Rejection> {
         let get = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
         // The last X-Forwarded-For entry is the one our own proxy added; earlier ones can
         // be forged by the client. Ignored completely unless TRUST_PROXY is on.
@@ -404,29 +551,45 @@ pub struct RegisterBody {
 }
 
 /// POST /api/auth/register - create an account. It can log in once an admin approves it.
+///
+/// The answer is the same when the email already has an account, so nobody can find out who uses BVC.
 pub async fn register(
     State(state): State<Shared>,
+    client: Client,
     Json(body): Json<RegisterBody>,
 ) -> Result<Response, AuthError> {
     let email = clean_email(&body.email).ok_or(BAD_EMAIL)?;
     check_password_length(&body.password)?;
     let display_name = body.display_name.trim().to_string();
-    if !(1..=32).contains(&display_name.chars().count())
-        || display_name.chars().any(char::is_control)
-    {
-        return Err(AuthError::BadInput("Display name must be 1-32 characters"));
+    check_display_name(&display_name)?;
+
+    if !state.limits.allow("register", ip_key(client.ip), 5, HOUR) {
+        return Err(AuthError::Slow(
+            "Too many new accounts from this network. Try again in an hour",
+        ));
     }
 
     let auth = &state.auth;
     let hash = auth.hash(body.password).await?;
-    sqlx::query("INSERT INTO users (email, display_name, password_hash) VALUES (?, ?, ?)")
-        .bind(&email)
-        .bind(&display_name)
-        .bind(&hash)
-        .execute(&auth.db)
-        .await
-        .map_err(AuthError::or_email_taken)?;
-    tracing::info!(%email, "registered, waiting for approval");
+    let added = sqlx::query(
+        "INSERT INTO users (email, display_name, password_hash, friend_code) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&email)
+    .bind(&display_name)
+    .bind(&hash)
+    .bind(new_friend_code())
+    .execute(&auth.db)
+    .await;
+    match added {
+        Ok(done) => tracing::info!(
+            user = done.last_insert_id(),
+            "registered, waiting for approval"
+        ),
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+            tracing::info!("someone tried to register an email that already has an account");
+        }
+        Err(e) => return Err(e.into()),
+    }
     Ok((StatusCode::CREATED, Json(json!({ "pending": true }))).into_response())
 }
 
@@ -456,8 +619,10 @@ pub async fn login(
         .execute(&auth.db)
         .await?
         .last_insert_id();
-    let (by_email, by_ip): (i64, i64) = sqlx::query_as(
+    let (by_pair, by_email, by_ip): (i64, i64, i64) = sqlx::query_as(
         "SELECT
+           (SELECT COUNT(*) FROM login_attempts
+             WHERE email = ? AND ip <=> ? AND success = 0 AND created_at > NOW(3) - INTERVAL 15 MINUTE),
            (SELECT COUNT(*) FROM login_attempts
              WHERE email = ? AND success = 0 AND created_at > NOW(3) - INTERVAL 15 MINUTE),
            (SELECT COUNT(*) FROM login_attempts
@@ -465,9 +630,11 @@ pub async fn login(
     )
     .bind(&email)
     .bind(client.ip_bytes())
+    .bind(&email)
+    .bind(client.ip_bytes())
     .fetch_one(&auth.db)
     .await?;
-    if by_email > MAX_FAILS_PER_EMAIL || by_ip > MAX_FAILS_PER_IP {
+    if by_pair > MAX_FAILS_PER_PAIR || by_email > MAX_FAILS_PER_EMAIL || by_ip > MAX_FAILS_PER_IP {
         // Refused attempts don't count, otherwise retrying would extend the wait forever.
         sqlx::query("DELETE FROM login_attempts WHERE id = ?")
             .bind(attempt)
@@ -477,21 +644,23 @@ pub async fn login(
     }
 
     // password_hash has a binary collation, so it is read as bytes.
-    let row: Option<(u64, String, Vec<u8>, bool, bool, bool)> = sqlx::query_as(
-        "SELECT id, display_name, password_hash, is_admin, is_disabled, approved_at IS NOT NULL
+    let row: Option<(u64, Vec<u8>, bool, bool)> = sqlx::query_as(
+        "SELECT id, password_hash, is_disabled, approved_at IS NOT NULL
          FROM users WHERE email = ?",
     )
     .bind(&email)
     .fetch_optional(&auth.db)
     .await?;
     let stored = match &row {
-        Some(r) => String::from_utf8_lossy(&r.2).into_owned(),
+        Some(r) => String::from_utf8_lossy(&r.1).into_owned(),
         None => auth.dummy_hash.clone(),
     };
     let password = body.password;
-    let matches = auth.heavy(move || verify_password(&password, &stored)).await?;
+    let matches = auth
+        .heavy(move || verify_password(&password, &stored))
+        .await?;
 
-    let Some((id, display_name, _, is_admin, disabled, approved)) = row.filter(|_| matches) else {
+    let Some((id, _, disabled, approved)) = row.filter(|_| matches) else {
         return Err(AuthError::WrongCredentials);
     };
     sqlx::query("UPDATE login_attempts SET success = 1 WHERE id = ?")
@@ -510,9 +679,12 @@ pub async fn login(
         .execute(&auth.db)
         .await?;
 
-    let set_cookie = auth.start_session(id, &client).await?;
-    tracing::info!(%email, "logged in");
-    let user = AuthUser { id, email, display_name, is_admin };
+    let (set_cookie, token) = auth.start_session(id, &client).await?;
+    tracing::info!(user = id, "logged in");
+    let user = auth
+        .find_session(&token)
+        .await?
+        .ok_or(AuthError::Internal)?;
     Ok(([(header::SET_COOKIE, set_cookie)], Json(user.json())).into_response())
 }
 
@@ -527,11 +699,17 @@ pub struct ForgotBody {
 /// so the response time doesn't tell either.
 pub async fn forgot(
     State(state): State<Shared>,
+    client: Client,
     Json(body): Json<ForgotBody>,
 ) -> Result<StatusCode, AuthError> {
     let email = clean_email(&body.email).ok_or(BAD_EMAIL)?;
     if state.auth.mailer.is_none() {
         return Err(AuthError::EmailOff);
+    }
+    if !state.limits.allow("forgot", ip_key(client.ip), 10, HOUR) {
+        return Err(AuthError::Slow(
+            "Too many requests from this network. Try again in an hour",
+        ));
     }
     tokio::spawn(async move {
         if let Err(e) = state.auth.send_reset(&email).await {
@@ -591,8 +769,11 @@ pub async fn reset(
         .await?;
     tx.commit().await?;
 
-    auth.forget_cached();
-    state.kick(Some(user_id), None, "Your password was changed. Please log in again.");
+    state.end_logins(
+        user_id,
+        |_| true,
+        "Your password was changed. Please log in again.",
+    );
     tracing::info!(user_id, "password reset");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -612,11 +793,19 @@ pub async fn logout(
         .bind(&hash[..])
         .execute(&state.auth.db)
         .await?;
-        state.auth.cache.lock().unwrap().remove(&hash);
+        let row: Option<(u64, u64)> =
+            sqlx::query_as("SELECT id, user_id FROM user_sessions WHERE token_hash = ?")
+                .bind(&hash[..])
+                .fetch_optional(&state.auth.db)
+                .await?;
+        // Also ends a call this browser has open in another tab.
+        if let Some((session, user)) = row {
+            state.end_logins(user, |s| s == session, "You logged out in another tab.");
+        }
     }
     Ok((
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, cookie("", 0, client.https))],
+        [(header::SET_COOKIE, client.clear_cookie())],
     )
         .into_response())
 }
@@ -638,7 +827,43 @@ pub fn clean_email(email: &str) -> Option<String> {
     ok.then_some(email)
 }
 
-fn check_password_length(password: &str) -> Result<(), AuthError> {
+/// Characters that take no space or change the direction of the text around them. In a name they
+/// let someone look like someone else, or like nobody.
+pub fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{200b}' | '\u{200c}'
+        | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
+        | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// 10 characters without look-alikes, about 49 random bits.
+pub fn new_friend_code() -> String {
+    const LETTERS: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    let mut code = String::new();
+    while code.len() < 10 {
+        let byte = (OsRng.next_u32() & 0xff) as usize;
+        if byte < LETTERS.len() * 8 {
+            // the rest would make some letters more likely
+            code.push(LETTERS[byte % LETTERS.len()] as char);
+        }
+    }
+    code
+}
+
+/// 1 to 32 characters that can be seen.
+pub fn check_display_name(name: &str) -> Result<(), AuthError> {
+    let bad = |c: char| c.is_control() || is_invisible(c);
+    // Emoji may be joined by U+200D, but a name can't be only that.
+    let visible = name
+        .chars()
+        .any(|c| c != '\u{200d}' && !('\u{fe00}'..='\u{fe0f}').contains(&c));
+    if (1..=32).contains(&name.chars().count()) && visible && !name.chars().any(bad) {
+        Ok(())
+    } else {
+        Err(AuthError::BadInput("Display name must be 1-32 characters"))
+    }
+}
+
+pub fn check_password_length(password: &str) -> Result<(), AuthError> {
     if (8..=128).contains(&password.chars().count()) {
         Ok(())
     } else {
@@ -702,11 +927,48 @@ mod tests {
 
     #[test]
     fn emails() {
-        assert_eq!(clean_email(" Bob.X+1@Example.com ").as_deref(), Some("bob.x+1@example.com"));
+        assert_eq!(
+            clean_email(" Bob.X+1@Example.com ").as_deref(),
+            Some("bob.x+1@example.com")
+        );
         let long = format!("{}@example.com", "x".repeat(250));
-        for bad in ["", "bob", "bob@", "a b@example.com", "bob@example.com\r\nBcc: x@y.z", "josé@example.com", &long] {
+        for bad in [
+            "",
+            "bob",
+            "bob@",
+            "a b@example.com",
+            "bob@example.com\r\nBcc: x@y.z",
+            "josé@example.com",
+            &long,
+        ] {
             assert_eq!(clean_email(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn names_must_be_visible_and_honest() {
+        for good in ["Budi", "José", "李雷", "👨\u{200d}👩\u{200d}👧 fam"] {
+            assert!(check_display_name(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "\u{200b}",
+            "\u{200d}",
+            "\u{3164}",
+            "Ad\u{202e}nim",
+            "Admin\u{200b}",
+            "a\nb",
+        ] {
+            assert!(check_display_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn friend_codes_have_no_look_alikes() {
+        let code = new_friend_code();
+        assert_eq!(code.len(), 10);
+        assert!(!code.contains(['0', 'O', '1', 'I', 'L']));
+        assert_ne!(code, new_friend_code());
     }
 
     #[test]

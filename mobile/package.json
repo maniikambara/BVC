@@ -5,9 +5,7 @@
   "description": "BVC Android app: a Capacitor shell around the BVC web client",
   "scripts": {
     "android:add": "cap add android && node scripts/patch-android.mjs",
-    "android:sync": "cap sync android && node scripts/patch-android.mjs",
-    "android:debug": "npm run android:sync && cd android && ./gradlew assembleDebug",
-    "android:open": "cap open android"
+    "android:sync": "cap sync android && node scripts/patch-android.mjs"
   },
   "dependencies": {
     "@capacitor/android": "^6.2.0",

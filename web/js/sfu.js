@@ -1,4 +1,4 @@
-﻿// Client for the SFU (your own BSFU or Cloudflare Realtime), talking through our Rust
+// Client for the SFU (your own BSFU or Cloudflare Realtime), talking through our Rust
 // backend (/api/sessions/...). One RTCPeerConnection per user carries every track we send
 // and receive.
 
@@ -18,13 +18,23 @@ function useCodec(transceiver, mimeType) {
 }
 
 /** What to give up first when the connection or the computer can't keep up. */
-async function setDegradation(sender, degradationPreference) {
+export async function setDegradation(sender, degradationPreference) {
   try {
     await sender.setParameters({ ...sender.getParameters(), degradationPreference });
   } catch (e) {
-    // Older browsers don't know this one and refuse it.
-    if (degradationPreference === "maintain-framerate-and-resolution") return setDegradation(sender, "maintain-framerate");
     console.warn("degradationPreference not applied", e);
+  }
+}
+
+/** Change limits (`maxBitrate`, `maxFramerate`) while sending. */
+export async function setEncoding(sender, limits) {
+  const params = sender.getParameters();
+  if (!params.encodings?.length) return;
+  Object.assign(params.encodings[0], limits);
+  try {
+    await sender.setParameters(params);
+  } catch (e) {
+    console.warn("sending limits not applied", e);
   }
 }
 
@@ -33,7 +43,7 @@ export class SfuClient {
    * @param {object} opts
    * @param {string} opts.apiBase   e.g. "" (same origin) or "https://call.example.com"
    * @param {RTCIceServer[]} opts.iceServers
-   * @param {(track: MediaStreamTrack, mid: string) => void} opts.onTrack
+   * @param {(track: MediaStreamTrack, mid: string, receiver: RTCRtpReceiver) => void} opts.onTrack
    * @param {number} opts.room       room id, so everyone in a room lands on the same SFU
    */
   constructor({ apiBase, iceServers, onTrack, room }) {
@@ -42,7 +52,7 @@ export class SfuClient {
     this.room = room;
     this.sessionId = null;
     this.pc = new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
-    this.pc.ontrack = (e) => this.onTrack(e.track, e.transceiver.mid);
+    this.pc.ontrack = (e) => this.onTrack(e.track, e.transceiver.mid, e.receiver);
     // All SDP negotiations must run one at a time on a single peer connection.
     this._queue = Promise.resolve();
   }
@@ -68,9 +78,9 @@ export class SfuClient {
   }
 
   async connect() {
-    const { sessionId } = await this._api("POST", `/sessions/new?room=${this.room}`, undefined, 8000);
-    this.sessionId = sessionId;
-    return sessionId;
+    const session = await this._api("POST", `/sessions/new?room=${this.room}`, undefined, 8000);
+    this.sessionId = session.sessionId;
+    return session; // also says which SFU it is on
   }
 
   /** Resolve once ICE is connected, has failed, or after timeoutMs. */
